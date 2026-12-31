@@ -41,6 +41,7 @@ struct CachedPoolMc {
     n_paths: usize,
     n_months: usize,
     delay_years: f64,
+    delay_df: Vec<f64>,
     cashflows: Vec<f64>,
     cum_r: Vec<f64>,
     wal_years: f64,
@@ -54,11 +55,12 @@ impl CachedPoolMc {
         for m in 0..self.n_months {
             let t_pay = ((m + 1) as f64) / 12.0 + self.delay_years;
             let oas_term = oas * t_pay;
+            let d_df = self.delay_df[m];
             let row_off = m * self.n_paths;
             let mut row_pv = 0.0_f64;
             for p in 0..self.n_paths {
                 let idx = row_off + p;
-                row_pv += self.cashflows[idx] * (-(self.cum_r[idx] + oas_term)).exp();
+                row_pv += self.cashflows[idx] * d_df * (-(self.cum_r[idx] + oas_term)).exp();
             }
             total_pv += row_pv;
         }
@@ -66,10 +68,25 @@ impl CachedPoolMc {
     }
 }
 
-fn simulate_cached_pool(pool: &PoolSpec, paths: &RatePaths) -> Result<CachedPoolMc> {
+fn compute_delay_df(curve: &YieldCurve, n_months: usize, delay_years: f64) -> Vec<f64> {
+    (0..n_months)
+        .map(|m| {
+            let t_cf = ((m + 1) as f64) / 12.0;
+            let t_pay = t_cf + delay_years;
+            curve.discount_factor(t_pay) / curve.discount_factor(t_cf).max(1e-300)
+        })
+        .collect()
+}
+
+fn simulate_cached_pool(
+    pool: &PoolSpec,
+    paths: &RatePaths,
+    curve: &YieldCurve,
+) -> Result<CachedPoolMc> {
     let n_paths = paths.n_paths;
     let n_months = pool.wam.min(paths.n_months);
     let delay_years = pool.agency.delay_years();
+    let delay_df = compute_delay_df(curve, n_months, delay_years);
     let mut cashflows = vec![0.0_f64; n_months * n_paths];
 
     let mut path_refi = vec![0.0_f64; n_months];
@@ -99,6 +116,7 @@ fn simulate_cached_pool(pool: &PoolSpec, paths: &RatePaths) -> Result<CachedPool
         n_paths,
         n_months,
         delay_years,
+        delay_df,
         cashflows,
         cum_r: paths.cum_short_rates[..n_months * n_paths].to_vec(),
         wal_years,
@@ -247,7 +265,7 @@ pub fn evaluate_pool_risk(
 
     let dy = bump_bps * 1e-4;
     let base_paths = simulate_rate_paths(curve, rate_model, pool.wam, mc_cfg)?;
-    let base_cached = simulate_cached_pool(pool, &base_paths)?;
+    let base_cached = simulate_cached_pool(pool, &base_paths, curve)?;
     let base_mc_pv = base_cached.price_at_oas(0.0);
 
     let z_spread = solve_z_spread(pool, curve, market_price)?;
@@ -265,8 +283,8 @@ pub fn evaluate_pool_risk(
     let dn_curve = curve.shift_parallel(-dy);
     let up_paths = simulate_rate_paths(&up_curve, rate_model, pool.wam, mc_cfg)?;
     let dn_paths = simulate_rate_paths(&dn_curve, rate_model, pool.wam, mc_cfg)?;
-    let p_up = simulate_cached_pool(pool, &up_paths)?.price_at_oas(oas);
-    let p_dn = simulate_cached_pool(pool, &dn_paths)?.price_at_oas(oas);
+    let p_up = simulate_cached_pool(pool, &up_paths, &up_curve)?.price_at_oas(oas);
+    let p_dn = simulate_cached_pool(pool, &dn_paths, &dn_curve)?.price_at_oas(oas);
 
     let oad = (p_dn - p_up) / (2.0 * p0 * dy);
     let oac = (p_dn + p_up - 2.0 * p0) / (p0 * dy * dy);
@@ -278,8 +296,8 @@ pub fn evaluate_pool_risk(
         let kc_dn = curve.shift_key_rate(idx, -dy)?;
         let kp_up = simulate_rate_paths(&kc_up, rate_model, pool.wam, mc_cfg)?;
         let kp_dn = simulate_rate_paths(&kc_dn, rate_model, pool.wam, mc_cfg)?;
-        let pv_u = simulate_cached_pool(pool, &kp_up)?.price_at_oas(oas);
-        let pv_d = simulate_cached_pool(pool, &kp_dn)?.price_at_oas(oas);
+        let pv_u = simulate_cached_pool(pool, &kp_up, &kc_up)?.price_at_oas(oas);
+        let pv_d = simulate_cached_pool(pool, &kp_dn, &kc_dn)?.price_at_oas(oas);
         *krd_slot = (pv_d - pv_u) / (2.0 * p0 * dy);
     }
     let krd_sum: f64 = krd.iter().sum();
@@ -314,11 +332,23 @@ pub fn evaluate_cmo_tranches(
 ) -> Result<Vec<RiskReport>> {
     pool.validate()?;
     cmo.validate(pool)?;
+    if !bump_bps.is_finite() || bump_bps <= 0.0 || bump_bps > 200.0 {
+        return Err(MbsError::InvalidInput(
+            "bump_bps must be in (0, 200]".to_string(),
+        ));
+    }
     if let Some(prices) = market_prices {
         if prices.len() != cmo.tranches.len() {
             return Err(MbsError::InvalidInput(
                 "market_prices len must equal cmo.tranches len".to_string(),
             ));
+        }
+        for (idx, &pr) in prices.iter().enumerate() {
+            if !pr.is_finite() || pr <= 0.0 {
+                return Err(MbsError::InvalidInput(format!(
+                    "market_prices[{idx}] must be finite and positive"
+                )));
+            }
         }
     }
     let dy = bump_bps * 1e-4;
@@ -343,16 +373,19 @@ pub fn evaluate_cmo_tranches(
     }
 
     let simulate_tranche_caches =
-        |target_curve: &YieldCurve| -> Result<(Vec<CachedPoolMc>, Vec<f64>)> {
+        |target_curve: &YieldCurve| -> Result<(Vec<CachedPoolMc>, Vec<f64>, f64, f64)> {
             let paths = simulate_rate_paths(target_curve, rate_model, pool.wam, mc_cfg)?;
             let n_paths = paths.n_paths;
             let n_months = pool.wam.min(paths.n_months);
+            let delay_df = compute_delay_df(target_curve, n_months, delay_years);
             let mut cfs_by_tr: Vec<Vec<f64>> = vec![vec![0.0_f64; n_months * n_paths]; n_tr];
             let mut wal_num = vec![0.0_f64; n_tr];
             let mut prin_sum = vec![0.0_f64; n_tr];
 
             let mut path_refi = vec![0.0_f64; n_months];
             let mut path_short = vec![0.0_f64; n_months];
+            let mut cpr_acc = 0.0_f64;
+            let mut burn_acc = 0.0_f64;
 
             for p in 0..n_paths {
                 for m in 0..n_months {
@@ -360,6 +393,10 @@ pub fn evaluate_cmo_tranches(
                     path_short[m] = paths.short_rates[m * n_paths + p];
                 }
                 let pcf = simulate_pool_path(pool, &path_refi)?;
+                for row in &pcf {
+                    cpr_acc += row.cpr;
+                    burn_acc += row.burnout;
+                }
                 let cmo_cf = run_cmo_waterfall(pool, cmo, &pcf, &path_short, &pac_schedules)?;
                 for ti in 0..n_tr {
                     for m in 0..n_months {
@@ -371,6 +408,9 @@ pub fn evaluate_cmo_tranches(
                 }
             }
 
+            let mean_cpr = cpr_acc / ((n_months * n_paths) as f64);
+            let mean_burnout = burn_acc / ((n_months * n_paths) as f64);
+
             let mut caches = Vec::with_capacity(n_tr);
             let mut wals = Vec::with_capacity(n_tr);
             for ti in 0..n_tr {
@@ -378,11 +418,12 @@ pub fn evaluate_cmo_tranches(
                     n_paths,
                     n_months,
                     delay_years,
+                    delay_df: delay_df.clone(),
                     cashflows: std::mem::take(&mut cfs_by_tr[ti]),
                     cum_r: paths.cum_short_rates[..n_months * n_paths].to_vec(),
                     wal_years: 0.0,
-                    mean_cpr: 0.0,
-                    mean_burnout: 0.0,
+                    mean_cpr,
+                    mean_burnout,
                 });
                 let wal = if prin_sum[ti] > 1e-12 {
                     wal_num[ti] / prin_sum[ti]
@@ -391,12 +432,12 @@ pub fn evaluate_cmo_tranches(
                 };
                 wals.push(wal);
             }
-            Ok((caches, wals))
+            Ok((caches, wals, mean_cpr, mean_burnout))
         };
 
-    let (base_caches, wals) = simulate_tranche_caches(curve)?;
-    let (up_caches, _) = simulate_tranche_caches(&curve.shift_parallel(dy))?;
-    let (dn_caches, _) = simulate_tranche_caches(&curve.shift_parallel(-dy))?;
+    let (base_caches, wals, mean_cpr, mean_burnout) = simulate_tranche_caches(curve)?;
+    let (up_caches, _, _, _) = simulate_tranche_caches(&curve.shift_parallel(dy))?;
+    let (dn_caches, _, _, _) = simulate_tranche_caches(&curve.shift_parallel(-dy))?;
 
     // Deterministic tranche cashflows for Z-spread
     let mut det_refi = Vec::with_capacity(pool.wam);
@@ -409,7 +450,14 @@ pub fn evaluate_cmo_tranches(
     let det_pcf = simulate_pool_path(pool, &det_refi)?;
     let det_cmo = run_cmo_waterfall(pool, cmo, &det_pcf, &det_short, &pac_schedules)?;
 
-    let mut reports = Vec::with_capacity(n_tr);
+    let mut base_pvs = Vec::with_capacity(n_tr);
+    let mut mkt_prices = Vec::with_capacity(n_tr);
+    let mut oas_vec = Vec::with_capacity(n_tr);
+    let mut z_vec = Vec::with_capacity(n_tr);
+    let mut p0_vec = Vec::with_capacity(n_tr);
+    let mut oad_vec = Vec::with_capacity(n_tr);
+    let mut oac_vec = Vec::with_capacity(n_tr);
+
     for ti in 0..n_tr {
         let base_pv = base_caches[ti].price_at_oas(0.0);
         let mkt = market_prices.map_or(base_pv, |arr| arr[ti]);
@@ -443,19 +491,46 @@ pub fn evaluate_cmo_tranches(
         let oad = (pd - pu) / (2.0 * p0 * dy);
         let oac = (pd + pu - 2.0 * p0) / (p0 * dy * dy);
 
+        base_pvs.push(base_pv);
+        mkt_prices.push(mkt);
+        oas_vec.push(oas);
+        z_vec.push(z_spread);
+        p0_vec.push(p0);
+        oad_vec.push(oad);
+        oac_vec.push(oac);
+    }
+
+    // 10-bucket Key-Rate Durations per CMO tranche
+    let mut krd_by_tr = vec![[0.0_f64; 10]; n_tr];
+    for (idx, _) in KRD_TENORS.iter().enumerate() {
+        let kc_up = curve.shift_key_rate(idx, dy)?;
+        let kc_dn = curve.shift_key_rate(idx, -dy)?;
+        let (k_up_caches, _, _, _) = simulate_tranche_caches(&kc_up)?;
+        let (k_dn_caches, _, _, _) = simulate_tranche_caches(&kc_dn)?;
+        for ti in 0..n_tr {
+            let pv_u = k_up_caches[ti].price_at_oas(oas_vec[ti]);
+            let pv_d = k_dn_caches[ti].price_at_oas(oas_vec[ti]);
+            krd_by_tr[ti][idx] = (pv_d - pv_u) / (2.0 * p0_vec[ti] * dy);
+        }
+    }
+
+    let mut reports = Vec::with_capacity(n_tr);
+    for ti in 0..n_tr {
+        let krd = krd_by_tr[ti];
+        let krd_sum: f64 = krd.iter().sum();
         reports.push(RiskReport {
             name: cmo.tranches[ti].name().to_string(),
-            base_mc_pv: base_pv,
-            market_price: mkt,
-            z_spread_bps: z_spread * 1e4,
-            oas_bps: oas * 1e4,
-            oad,
-            oac,
+            base_mc_pv: base_pvs[ti],
+            market_price: mkt_prices[ti],
+            z_spread_bps: z_vec[ti] * 1e4,
+            oas_bps: oas_vec[ti] * 1e4,
+            oad: oad_vec[ti],
+            oac: oac_vec[ti],
             wal_years: wals[ti],
-            mean_cpr: 0.0,
-            mean_burnout: 0.0,
-            krd: [0.0; 10],
-            krd_sum: 0.0,
+            mean_cpr,
+            mean_burnout,
+            krd,
+            krd_sum,
         });
     }
 

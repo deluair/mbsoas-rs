@@ -285,6 +285,12 @@ int main(int argc, char **argv) {
         return 4;
     }
 
+    if (d.n_paths > (UINT64_MAX - HEADER_BYTES - 32 * d.n_months) / (16 * d.n_months)) {
+        free(buf);
+        fprintf(stderr, "Header size overflow\n");
+        return 4;
+    }
+
     uint64_t expected_elems = 4 * d.n_months + 2 * d.n_months * d.n_paths;
     uint64_t expected_bytes = HEADER_BYTES + expected_elems * 8;
     if ((uint64_t)fsz != expected_bytes) {

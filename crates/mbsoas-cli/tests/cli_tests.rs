@@ -28,6 +28,8 @@ fn test_cli_pool_and_cmo_commands() {
     let cmo_txt = String::from_utf8_lossy(&cmo_out.stdout);
     assert!(cmo_txt.contains("\"PAC\""));
     assert!(cmo_txt.contains("\"IO\""));
+    assert!(cmo_txt.contains("\"krd_sum\""));
+    assert!(cmo_txt.contains("\"krd\""));
 }
 
 #[test]

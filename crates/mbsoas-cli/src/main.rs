@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
 //! CLI binary `mbsoas` for Agency MBS/CMO prepayment, Hull-White/LMM OAS, Z-spread, OAD/OAC, KRD, and `MBSOAS01` benchmark execution.
 
 use std::env;
@@ -242,9 +243,23 @@ fn run() -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
             let mut items = Vec::new();
             for r in reps {
+                let mut krd_pairs = Vec::new();
+                for (lbl, val) in KRD_LABELS.iter().zip(r.krd.iter()) {
+                    krd_pairs.push(format!("\"{lbl}\": {val:.8}"));
+                }
                 items.push(format!(
-                    "  {{\"tranche\": \"{}\", \"pv\": {:.6}, \"z_spread_bps\": {:.6}, \"oas_bps\": {:.6}, \"oad\": {:.6}, \"oac\": {:.6}, \"wal_years\": {:.6}}}",
-                    r.name, r.base_mc_pv, r.z_spread_bps, r.oas_bps, r.oad, r.oac, r.wal_years
+                    "  {{\"tranche\": \"{}\", \"pv\": {:.6}, \"z_spread_bps\": {:.6}, \"oas_bps\": {:.6}, \"oad\": {:.6}, \"oac\": {:.6}, \"wal_years\": {:.6}, \"mean_cpr\": {:.6}, \"mean_burnout\": {:.6}, \"krd_sum\": {:.6}, \"krd\": {{ {} }}}}",
+                    r.name,
+                    r.base_mc_pv,
+                    r.z_spread_bps,
+                    r.oas_bps,
+                    r.oad,
+                    r.oac,
+                    r.wal_years,
+                    r.mean_cpr,
+                    r.mean_burnout,
+                    r.krd_sum,
+                    krd_pairs.join(", ")
                 ));
             }
             println!("[\n{}\n]", items.join(",\n"));

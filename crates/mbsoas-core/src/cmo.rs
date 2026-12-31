@@ -138,17 +138,87 @@ impl CmoStructure {
                     tr.name()
                 )));
             }
-            if let CmoTrancheSpec::Pac {
-                lower_psa,
-                upper_psa,
-                ..
-            } = tr
-            {
-                if *lower_psa < 0.0 || *upper_psa < *lower_psa {
-                    return Err(MbsError::InvalidInput(format!(
-                        "PAC tranche {} has invalid PSA collar [{lower_psa}, {upper_psa}]",
-                        tr.name()
-                    )));
+            match tr {
+                CmoTrancheSpec::Sequential { coupon, .. }
+                | CmoTrancheSpec::Support { coupon, .. } => {
+                    if !coupon.is_finite() || *coupon < 0.0 {
+                        return Err(MbsError::InvalidInput(format!(
+                            "tranche {} has invalid coupon",
+                            tr.name()
+                        )));
+                    }
+                }
+                CmoTrancheSpec::Pac {
+                    coupon,
+                    lower_psa,
+                    upper_psa,
+                    ..
+                } => {
+                    if !coupon.is_finite()
+                        || *coupon < 0.0
+                        || !lower_psa.is_finite()
+                        || !upper_psa.is_finite()
+                        || *lower_psa < 0.0
+                        || *upper_psa < *lower_psa
+                    {
+                        return Err(MbsError::InvalidInput(format!(
+                            "PAC tranche {} has invalid coupon or PSA collar [{lower_psa}, {upper_psa}]",
+                            tr.name()
+                        )));
+                    }
+                }
+                CmoTrancheSpec::Io {
+                    notional_share,
+                    coupon_strip,
+                    ..
+                } => {
+                    if !notional_share.is_finite()
+                        || *notional_share < 0.0
+                        || !coupon_strip.is_finite()
+                        || *coupon_strip < 0.0
+                    {
+                        return Err(MbsError::InvalidInput(format!(
+                            "IO tranche {} has invalid notional_share or coupon_strip",
+                            tr.name()
+                        )));
+                    }
+                }
+                CmoTrancheSpec::Po { .. } => {}
+                CmoTrancheSpec::Floater {
+                    spread,
+                    multiplier,
+                    cap,
+                    floor,
+                    ..
+                } => {
+                    if !spread.is_finite()
+                        || !multiplier.is_finite()
+                        || !cap.is_finite()
+                        || !floor.is_finite()
+                        || *cap < *floor
+                    {
+                        return Err(MbsError::InvalidInput(format!(
+                            "Floater tranche {} has invalid rate/cap/floor bounds",
+                            tr.name()
+                        )));
+                    }
+                }
+                CmoTrancheSpec::InverseFloater {
+                    max_coupon,
+                    multiplier,
+                    floor,
+                    ..
+                } => {
+                    if !max_coupon.is_finite()
+                        || !multiplier.is_finite()
+                        || !floor.is_finite()
+                        || *max_coupon < *floor
+                    {
+                        return Err(MbsError::InvalidInput(format!(
+                            "InverseFloater tranche {} has invalid coupon/floor bounds",
+                            tr.name()
+                        )));
+                    }
                 }
             }
             total_prin += bal;

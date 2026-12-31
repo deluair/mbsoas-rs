@@ -191,8 +191,20 @@ impl MbsoasBinaryDataset {
             ));
         }
 
-        let expected_elems = 4 * n_months + 2 * n_months * n_paths;
-        let expected_bytes = HEADER_BYTES + expected_elems * 8;
+        let path_elems = n_months
+            .checked_mul(n_paths)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| {
+                MbsError::BinaryFormatError("n_paths * n_months overflow".to_string())
+            })?;
+        let expected_elems = n_months
+            .checked_mul(4)
+            .and_then(|v| v.checked_add(path_elems))
+            .ok_or_else(|| MbsError::BinaryFormatError("element count overflow".to_string()))?;
+        let expected_bytes = expected_elems
+            .checked_mul(8)
+            .and_then(|v| v.checked_add(HEADER_BYTES))
+            .ok_or_else(|| MbsError::BinaryFormatError("byte length overflow".to_string()))?;
         if raw.len() != expected_bytes {
             return Err(MbsError::BinaryFormatError(format!(
                 "file size mismatch: got {} bytes, expected {expected_bytes}",

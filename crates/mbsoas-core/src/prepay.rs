@@ -215,11 +215,24 @@ impl PoolSpec {
                 }
             }
             PrepayModel::RichardRoll(p) => {
-                if p.seasoning_months <= 0.0
+                if !p.a.is_finite()
+                    || !p.b.is_finite()
+                    || !p.c.is_finite()
+                    || !p.d.is_finite()
+                    || !p.seasoning_months.is_finite()
+                    || !p.burn_floor.is_finite()
+                    || !p.burn_decay.is_finite()
+                    || !p.factor_power.is_finite()
+                    || !p.cpr_cap.is_finite()
+                    || p.c <= 0.0
+                    || p.seasoning_months <= 0.0
                     || p.burn_floor <= 0.0
                     || p.burn_floor > 1.0
+                    || p.burn_decay < 0.0
+                    || p.factor_power < 0.0
                     || p.cpr_cap <= 0.0
                     || p.cpr_cap >= 1.0
+                    || p.seasonality.iter().any(|&s| !s.is_finite() || s < 0.0)
                 {
                     return Err(MbsError::InvalidInput(
                         "invalid RichardRoll parameters".to_string(),
@@ -227,13 +240,24 @@ impl PoolSpec {
                 }
             }
             PrepayModel::HayreSCurve(p) => {
-                if p.cpr_min < 0.0
+                if !p.cpr_min.is_finite()
+                    || !p.cpr_max.is_finite()
+                    || !p.slope.is_finite()
+                    || !p.refi_thresh.is_finite()
+                    || !p.seasoning_months.is_finite()
+                    || !p.burn_floor.is_finite()
+                    || !p.burn_decay.is_finite()
+                    || !p.cpr_cap.is_finite()
+                    || p.cpr_min < 0.0
                     || p.cpr_max < p.cpr_min
+                    || p.slope < 0.0
                     || p.seasoning_months <= 0.0
                     || p.burn_floor <= 0.0
                     || p.burn_floor > 1.0
+                    || p.burn_decay < 0.0
                     || p.cpr_cap <= 0.0
                     || p.cpr_cap >= 1.0
+                    || p.seasonality.iter().any(|&s| !s.is_finite() || s < 0.0)
                 {
                     return Err(MbsError::InvalidInput(
                         "invalid HayreSCurve parameters".to_string(),
