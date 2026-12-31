@@ -1,0 +1,71 @@
+{
+  "repo": "mbsoas-rs",
+  "crate": "mbsoas",
+  "domain": "finance",
+  "measured_at_utc": "2026-12-31T01:42:06.864235+00:00",
+  "primary_host": "m5",
+  "dataset": {
+    "name": "mbsoas_scale",
+    "n_paths": 1024,
+    "n_months": 360,
+    "rust_threads": 10
+  },
+  "engines": {
+    "rust_m5": {
+      "median_ms": 31.3663,
+      "scale_ms_median": 31.3663,
+      "peak_rss_mib": 18.984
+    },
+    "silicon_m5": {
+      "median_ms": 57.9637,
+      "scale_ms_median": 57.9637,
+      "peak_rss_mib": 18.281
+    },
+    "c_m5": {
+      "median_ms": 85.353,
+      "scale_ms_median": 85.353,
+      "peak_rss_mib": 12.781
+    },
+    "python_m5": {
+      "median_ms": 214.8399,
+      "scale_ms_median": 214.8399,
+      "peak_rss_mib": 46.125
+    }
+  },
+  "workloads": {
+    "scale": {
+      "raw_arm64": {
+        "median_ms": 57.9637,
+        "peak_rss_mib": 18.281
+      },
+      "rust": {
+        "median_ms": 31.3663,
+        "peak_rss_mib": 18.984
+      },
+      "c_o3": {
+        "median_ms": 85.353,
+        "peak_rss_mib": 12.781
+      },
+      "python": {
+        "median_ms": 214.8399,
+        "peak_rss_mib": 46.125
+      }
+    }
+  },
+  "speedups": {
+    "rust_vs_python": 6.85,
+    "rust_vs_c": 2.72,
+    "silicon_vs_python": 3.71,
+    "silicon_vs_c": 1.47
+  },
+  "parity": {
+    "max_abs_diff": 2.2998491999715043e-11,
+    "max_rel_diff": 1.0495098013858208e-11
+  },
+  "silicon": {
+    "binary_bytes": 16635,
+    "binary_kib": 16.25,
+    "instructions": 1164,
+    "neon_instructions": 130
+  }
+}

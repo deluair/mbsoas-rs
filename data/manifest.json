@@ -1,0 +1,28 @@
+{
+  "files": [
+    {
+      "file": "data/mbsoas_parity.bin",
+      "n_paths": 64,
+      "n_months": 360,
+      "seed": 101,
+      "size_bytes": 380288,
+      "sha256": "9e2f5d47ab38008bef1420c3ef4d340d5f8d93e805b92947fc3c618ef95fa534"
+    },
+    {
+      "file": "data/mbsoas_odd.bin",
+      "n_paths": 65,
+      "n_months": 180,
+      "seed": 202,
+      "size_bytes": 193088,
+      "sha256": "5b2b232027dbf8852c75f420ee223bec4e92ff8f4f164b75a540ea7b303025fa"
+    },
+    {
+      "file": "data/mbsoas_scale.bin",
+      "n_paths": 1024,
+      "n_months": 360,
+      "seed": 303,
+      "size_bytes": 5909888,
+      "sha256": "8152180e8d8be77801b962416905a3fb3444ab700b9a6323a59ea7eefd422af1"
+    }
+  ]
+}

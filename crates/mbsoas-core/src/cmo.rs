@@ -1,0 +1,367 @@
+//! Agency CMO (Collateralized Mortgage Obligation) tranche waterfall engine:
+//! Sequential Pay (with Z-accrual), PAC/Support collar bands, IO/PO strips, and Floater/Inverse Floater.
+
+use crate::error::{MbsError, Result};
+use crate::prepay::{simulate_pool_path, PoolMonthCashflow, PoolSpec, PrepayModel};
+
+/// Specification of a single CMO tranche backed by an Agency MBS pool.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CmoTrancheSpec {
+    /// Sequential-pay tranche (or Z-accrual tranche when `is_z_accrual = true`).
+    Sequential {
+        /// Tranche identifier (e.g., `"A1"`, `"A2"`, `"Z"`).
+        name: String,
+        /// Initial principal face balance.
+        balance: f64,
+        /// Annualized coupon rate (decimal).
+        coupon: f64,
+        /// If true, accrues interest to its own balance until prior principal tranches retire.
+        is_z_accrual: bool,
+    },
+    /// Planned Amortization Class (PAC) tranche protected by PSA collar `[lower_psa, upper_psa]`.
+    Pac {
+        /// Tranche identifier.
+        name: String,
+        /// Initial principal face balance.
+        balance: f64,
+        /// Annualized coupon rate (decimal).
+        coupon: f64,
+        /// Lower PSA collar multiplier (e.g. `1.0` = 100% PSA).
+        lower_psa: f64,
+        /// Upper PSA collar multiplier (e.g. `3.0` = 300% PSA).
+        upper_psa: f64,
+    },
+    /// Companion / Support tranche absorbing prepayment volatility around PAC tranches.
+    Support {
+        /// Tranche identifier.
+        name: String,
+        /// Initial principal face balance.
+        balance: f64,
+        /// Annualized coupon rate (decimal).
+        coupon: f64,
+    },
+    /// Interest-Only (IO) strip receiving `coupon_strip` on `notional_share` of remaining pool balance.
+    Io {
+        /// Tranche identifier.
+        name: String,
+        /// Share of pool notional (`0..=1`).
+        notional_share: f64,
+        /// Annualized IO strip coupon rate (decimal).
+        coupon_strip: f64,
+    },
+    /// Principal-Only (PO) strip receiving principal cashflows without coupon interest.
+    Po {
+        /// Tranche identifier.
+        name: String,
+        /// Initial principal face balance.
+        balance: f64,
+    },
+    /// Floating-rate tranche: `coupon = clamp(multiplier * short_rate + spread, floor, cap)`.
+    Floater {
+        /// Tranche identifier.
+        name: String,
+        /// Initial principal face balance.
+        balance: f64,
+        /// Spread over index rate (decimal).
+        spread: f64,
+        /// Index multiplier (typically `1.0`).
+        multiplier: f64,
+        /// Maximum coupon cap (decimal).
+        cap: f64,
+        /// Minimum coupon floor (decimal).
+        floor: f64,
+    },
+    /// Inverse floating-rate tranche: `coupon = clamp(max_coupon - multiplier * short_rate, floor, max_coupon)`.
+    InverseFloater {
+        /// Tranche identifier.
+        name: String,
+        /// Initial principal face balance.
+        balance: f64,
+        /// Maximum coupon at zero short rate (decimal).
+        max_coupon: f64,
+        /// Inverse leverage multiplier on short rate.
+        multiplier: f64,
+        /// Minimum coupon floor (decimal).
+        floor: f64,
+    },
+}
+
+impl CmoTrancheSpec {
+    /// Tranche name.
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Sequential { name, .. }
+            | Self::Pac { name, .. }
+            | Self::Support { name, .. }
+            | Self::Io { name, .. }
+            | Self::Po { name, .. }
+            | Self::Floater { name, .. }
+            | Self::InverseFloater { name, .. } => name,
+        }
+    }
+
+    /// Principal face balance (`0.0` for IO notional strips).
+    pub fn principal_balance(&self) -> f64 {
+        match self {
+            Self::Sequential { balance, .. }
+            | Self::Pac { balance, .. }
+            | Self::Support { balance, .. }
+            | Self::Po { balance, .. }
+            | Self::Floater { balance, .. }
+            | Self::InverseFloater { balance, .. } => *balance,
+            Self::Io { .. } => 0.0,
+        }
+    }
+}
+
+/// Complete CMO deal structure backed by an Agency MBS pool.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CmoStructure {
+    /// Ordered list of tranches defining waterfall priority.
+    pub tranches: Vec<CmoTrancheSpec>,
+}
+
+impl CmoStructure {
+    /// Validate tranche balances against collateral pool face balance.
+    pub fn validate(&self, pool: &PoolSpec) -> Result<()> {
+        if self.tranches.is_empty() {
+            return Err(MbsError::InvalidInput(
+                "CMO structure must contain at least one tranche".to_string(),
+            ));
+        }
+        let mut total_prin = 0.0;
+        for tr in &self.tranches {
+            let bal = tr.principal_balance();
+            if !bal.is_finite() || bal < 0.0 {
+                return Err(MbsError::InvalidInput(format!(
+                    "tranche {} has invalid balance",
+                    tr.name()
+                )));
+            }
+            if let CmoTrancheSpec::Pac {
+                lower_psa,
+                upper_psa,
+                ..
+            } = tr
+            {
+                if *lower_psa < 0.0 || *upper_psa < *lower_psa {
+                    return Err(MbsError::InvalidInput(format!(
+                        "PAC tranche {} has invalid PSA collar [{lower_psa}, {upper_psa}]",
+                        tr.name()
+                    )));
+                }
+            }
+            total_prin += bal;
+        }
+        if (total_prin - pool.initial_balance).abs() > 1e-4 {
+            return Err(MbsError::InvalidInput(format!(
+                "CMO tranche principal sum {total_prin:.6} != pool initial_balance {:.6}",
+                pool.initial_balance
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Monthly tranche cashflow arrays over a single path (`[tranche][month]`).
+#[derive(Debug, Clone)]
+pub struct CmoPathCashflows {
+    /// Tranche total cashflow (`principal + interest`) `[tranche][month]`.
+    pub cashflows: Vec<Vec<f64>>,
+    /// Tranche principal payments `[tranche][month]`.
+    pub principals: Vec<Vec<f64>>,
+}
+
+/// Precompute PAC minimum-balance scheduled principal bands per month for a given PAC tranche.
+pub fn compute_pac_schedule(
+    pool: &PoolSpec,
+    pac_balance: f64,
+    lower_psa: f64,
+    upper_psa: f64,
+) -> Result<Vec<f64>> {
+    let mut low_pool = pool.clone();
+    low_pool.prepay_model = PrepayModel::Psa {
+        multiplier: lower_psa,
+    };
+    let mut high_pool = pool.clone();
+    high_pool.prepay_model = PrepayModel::Psa {
+        multiplier: upper_psa,
+    };
+    let flat_rates = vec![pool.wac; pool.wam];
+    let cf_low = simulate_pool_path(&low_pool, &flat_rates)?;
+    let cf_high = simulate_pool_path(&high_pool, &flat_rates)?;
+
+    // Standard PAC schedule: min cumulative principal band -> scheduled principal per month
+    // scaled smoothly so cumulative scheduled principal equals `pac_balance`.
+    let mut raw_sched = Vec::with_capacity(pool.wam);
+    let mut prev_min_cum = 0.0_f64;
+    let mut total_sched = 0.0_f64;
+    for t in 0..pool.wam {
+        let cum_low = pool.initial_balance - cf_low[t].ending_balance;
+        let cum_high = pool.initial_balance - cf_high[t].ending_balance;
+        let min_cum = cum_low.min(cum_high);
+        let delta = (min_cum - prev_min_cum).max(0.0);
+        prev_min_cum = min_cum;
+        raw_sched.push(delta);
+        total_sched += delta;
+    }
+
+    if total_sched > 1e-12 {
+        let scale = (pac_balance / total_sched).min(1.0);
+        for v in &mut raw_sched {
+            *v *= scale;
+        }
+    }
+    Ok(raw_sched)
+}
+
+/// Route a single path of pool cashflows and short rates through the CMO waterfall.
+pub fn run_cmo_waterfall(
+    pool: &PoolSpec,
+    cmo: &CmoStructure,
+    pool_cfs: &[PoolMonthCashflow],
+    short_rates: &[f64],
+    pac_schedules: &[Option<Vec<f64>>],
+) -> Result<CmoPathCashflows> {
+    let n_tr = cmo.tranches.len();
+    let n_m = pool_cfs.len();
+    if short_rates.len() < n_m {
+        return Err(MbsError::InvalidInput(
+            "short_rates shorter than pool cashflows".to_string(),
+        ));
+    }
+
+    let mut balances: Vec<f64> = cmo.tranches.iter().map(|t| t.principal_balance()).collect();
+    let mut cashflows = vec![vec![0.0_f64; n_m]; n_tr];
+    let mut principals = vec![vec![0.0_f64; n_m]; n_tr];
+
+    for t in 0..n_m {
+        let pcf = &pool_cfs[t];
+        let r_m = short_rates[t].max(0.0);
+        let mut avail_prin = pcf.total_principal;
+
+        // Track Z-accrual tranches: if an earlier principal tranche still has balance > 1e-10,
+        // Z-tranche accrues interest into its balance and adds that cash to `avail_prin`.
+        let mut z_accrued_flags = vec![false; n_tr];
+        for (i, tr) in cmo.tranches.iter().enumerate() {
+            if let CmoTrancheSpec::Sequential {
+                coupon,
+                is_z_accrual: true,
+                ..
+            } = tr
+            {
+                let prior_outstanding = (0..i).any(|j| balances[j] > 1e-10);
+                if prior_outstanding && balances[i] > 1e-10 {
+                    let z_int = balances[i] * (*coupon / 12.0);
+                    balances[i] += z_int;
+                    avail_prin += z_int;
+                    z_accrued_flags[i] = true;
+                }
+            }
+        }
+
+        // First compute interest cashflows for each tranche from beginning-of-month balances.
+        for (i, tr) in cmo.tranches.iter().enumerate() {
+            let beg_bal = balances[i];
+            let tr_int = match tr {
+                CmoTrancheSpec::Sequential {
+                    coupon,
+                    is_z_accrual,
+                    ..
+                } => {
+                    if *is_z_accrual && z_accrued_flags[i] {
+                        0.0
+                    } else {
+                        beg_bal * (*coupon / 12.0)
+                    }
+                }
+                CmoTrancheSpec::Pac { coupon, .. } | CmoTrancheSpec::Support { coupon, .. } => {
+                    beg_bal * (*coupon / 12.0)
+                }
+                CmoTrancheSpec::Io {
+                    notional_share,
+                    coupon_strip,
+                    ..
+                } => pcf.beginning_balance * (*notional_share) * (*coupon_strip / 12.0),
+                CmoTrancheSpec::Po { .. } => 0.0,
+                CmoTrancheSpec::Floater {
+                    spread,
+                    multiplier,
+                    cap,
+                    floor,
+                    ..
+                } => {
+                    let cpn = (multiplier * r_m + spread).clamp(*floor, *cap);
+                    beg_bal * (cpn / 12.0)
+                }
+                CmoTrancheSpec::InverseFloater {
+                    max_coupon,
+                    multiplier,
+                    floor,
+                    ..
+                } => {
+                    let cpn = (max_coupon - multiplier * r_m).clamp(*floor, *max_coupon);
+                    beg_bal * (cpn / 12.0)
+                }
+            };
+            cashflows[i][t] += tr_int;
+        }
+
+        // Principal distribution pass 1: PAC tranches up to scheduled PAC target.
+        for (i, tr) in cmo.tranches.iter().enumerate() {
+            if let CmoTrancheSpec::Pac { .. } = tr {
+                if balances[i] > 1e-12 && avail_prin > 1e-12 {
+                    let sched = pac_schedules
+                        .get(i)
+                        .and_then(|opt| opt.as_ref())
+                        .and_then(|vec| vec.get(t))
+                        .copied()
+                        .unwrap_or(balances[i]);
+                    let pay = sched.min(balances[i]).min(avail_prin);
+                    balances[i] -= pay;
+                    avail_prin -= pay;
+                    principals[i][t] += pay;
+                    cashflows[i][t] += pay;
+                }
+            }
+        }
+
+        // Principal distribution pass 2: Support tranches absorb excess principal before breaking PACs.
+        for (i, tr) in cmo.tranches.iter().enumerate() {
+            if let CmoTrancheSpec::Support { .. } = tr {
+                if balances[i] > 1e-12 && avail_prin > 1e-12 {
+                    let pay = balances[i].min(avail_prin);
+                    balances[i] -= pay;
+                    avail_prin -= pay;
+                    principals[i][t] += pay;
+                    cashflows[i][t] += pay;
+                }
+            }
+        }
+
+        // Principal distribution pass 3: Sequential / PO / Floater / InverseFloater / leftover PACs in order.
+        for (i, tr) in cmo.tranches.iter().enumerate() {
+            if avail_prin <= 1e-12 {
+                break;
+            }
+            match tr {
+                CmoTrancheSpec::Io { .. } => {}
+                _ => {
+                    if balances[i] > 1e-12 {
+                        let pay = balances[i].min(avail_prin);
+                        balances[i] -= pay;
+                        avail_prin -= pay;
+                        principals[i][t] += pay;
+                        cashflows[i][t] += pay;
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = pool;
+    Ok(CmoPathCashflows {
+        cashflows,
+        principals,
+    })
+}
