@@ -3,7 +3,7 @@
 
 use crate::error::{MbsError, Result};
 
-/// Default 12-month US mortgage housing-turnover seasonality multipliers (Jan..Dec, mean = 1.0).
+/// Default 12-month US mortgage housing-turnover seasonality multipliers (Jan..Dec).
 pub const DEFAULT_SEASONALITY: [f64; 12] = [
     0.85, 0.88, 0.96, 1.02, 1.09, 1.15, 1.16, 1.13, 1.04, 0.96, 0.89, 0.87,
 ];
@@ -13,7 +13,7 @@ pub const DEFAULT_SEASONALITY: [f64; 12] = [
 pub enum AgencyType {
     /// Fannie Mae (FNMA) UMBS pass-through (54 stated delay days -> 24 effective delay days).
     Fnma,
-    /// Freddie Mac (FHLMC) UMBS/Gold pass-through (54 stated delay days; legacy 45-day Gold supported via custom).
+    /// Freddie Mac (FHLMC) UMBS pass-through (54 stated delay days).
     Fhlmc,
     /// Freddie Mac Legacy PC (75 stated delay days -> 45 effective delay days).
     FhlmcLegacyPc,
@@ -189,6 +189,11 @@ impl PoolSpec {
                 "pass_through_coupon must be in [0.0, wac]".to_string(),
             ));
         }
+        if self.wala > 360 || self.start_month_of_year >= 12 {
+            return Err(MbsError::InvalidInput(
+                "WALA must be <= 360 and starting month in 0..12".into(),
+            ));
+        }
         if self.wam == 0 || self.wam > 360 {
             return Err(MbsError::InvalidInput(
                 "wam must be in 1..=360 months".to_string(),
@@ -270,13 +275,42 @@ impl PoolSpec {
 }
 
 /// Convert annual CPR (`0 <= cpr < 1`) into Single Monthly Mortality `SMM = 1 - (1 - CPR)^(1/12)`.
+#[inline]
 pub fn cpr_to_smm(cpr: f64) -> f64 {
-    let clamped = cpr.clamp(0.0, 0.999999);
-    if clamped == 0.0 {
-        0.0
-    } else {
-        1.0 - (1.0 - clamped).powf(1.0 / 12.0)
+    if !(0.0..=0.65).contains(&cpr) {
+        return -((-cpr.clamp(0.0, 1.0)).ln_1p() / 12.0).exp_m1();
     }
+    // z = tanh(-log(1-CPR)/2). For a=1/12, SMM=2h/(1+h), h=tanh(a atanh z).
+    // Evaluate the continued fraction h = az/(1+(a²-1)z²/(3+(a²-4)z²/(5+...)))
+    // through k=13 as two independent polynomials, normalized to unit constants.
+    const P: [f64; 7] = [
+        1.0,
+        -3.036008230452675,
+        3.5229803717040085,
+        -1.9476120948073155,
+        0.5186422325406946,
+        -0.058523929468085094,
+        0.001859749622546503,
+    ];
+    const Q: [f64; 8] = [
+        1.0,
+        -3.3670267489711936,
+        4.439836962734339,
+        -2.8923547398523732,
+        0.9629911562848147,
+        -0.1518616729833696,
+        0.008921086170290516,
+        -8.483972611767776e-05,
+    ];
+    let z = cpr / (2.0 - cpr);
+    let poly = |coeff: &[f64]| {
+        coeff
+            .iter()
+            .rev()
+            .fold(0.0_f64, |v, &c| v.mul_add(z * z, c))
+    };
+    let top = z * poly(&P);
+    (2.0 * top) / (12.0 * poly(&Q) + top)
 }
 
 /// Standard 100% PSA annual CPR at loan age `age_months` (1-indexed: month 1 -> 0.2% .. month 30 -> 6.0%).
@@ -297,7 +331,7 @@ pub fn scheduled_payment_rate(wac_monthly: f64, rem_months: usize) -> f64 {
     if wac_monthly <= 1e-12 {
         return 1.0 / (rem_months as f64);
     }
-    let denom = 1.0 - (1.0 + wac_monthly).powi(-(rem_months as i32));
+    let denom = -(-(rem_months as f64) * wac_monthly.ln_1p()).exp_m1();
     wac_monthly / denom
 }
 
@@ -339,13 +373,45 @@ pub fn simulate_pool_path(pool: &PoolSpec, refi_rates: &[f64]) -> Result<Vec<Poo
         )));
     }
 
-    let wac_m = pool.wac / 12.0;
-    let cpn_m = pool.pass_through_coupon / 12.0;
-    let mut bal = pool.initial_balance;
-    let mut cum_pos_inc = 0.0;
-    let mut out = Vec::with_capacity(pool.wam);
+    if refi_rates[..pool.wam].iter().any(|v| !v.is_finite()) {
+        return Err(MbsError::InvalidInput("non-finite refinancing rate".into()));
+    }
+    let mut state = PoolState::new(pool);
+    Ok(refi_rates[..pool.wam]
+        .iter()
+        .enumerate()
+        .map(|(t, &refi)| {
+            let payment = scheduled_payment_rate(pool.wac / 12.0, pool.wam - t);
+            state.step(pool, t, refi, payment)
+        })
+        .collect())
+}
 
-    for (t, &raw_refi) in refi_rates.iter().enumerate().take(pool.wam) {
+#[derive(Clone, Copy)]
+pub(crate) struct PoolState {
+    balance: f64,
+    incentive: f64,
+}
+
+impl PoolState {
+    pub(crate) fn new(pool: &PoolSpec) -> Self {
+        Self {
+            balance: pool.initial_balance,
+            incentive: 0.0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn step(
+        &mut self,
+        pool: &PoolSpec,
+        t: usize,
+        raw_refi: f64,
+        pmt_rate: f64,
+    ) -> PoolMonthCashflow {
+        let wac_m = pool.wac / 12.0;
+        let cpn_m = pool.pass_through_coupon / 12.0;
+        let bal = self.balance;
         let rem = pool.wam - t;
         let age = pool.wala + t + 1;
         let cal_month = (pool.start_month_of_year + t) % 12;
@@ -363,7 +429,7 @@ pub fn simulate_pool_path(pool: &PoolSpec, refi_rates: &[f64]) -> Result<Vec<Poo
                 let age_ramp = ((age as f64) / p.seasoning_months).min(1.0);
                 let factor = (bal / pool.initial_balance).clamp(0.0, 1.0);
                 let burn_inc =
-                    p.burn_floor + (1.0 - p.burn_floor) * (-p.burn_decay * cum_pos_inc).exp();
+                    p.burn_floor + (1.0 - p.burn_floor) * (-p.burn_decay * self.incentive).exp();
                 let burn_fac = if p.factor_power > 0.0 {
                     p.burn_floor + (1.0 - p.burn_floor) * factor.powf(p.factor_power)
                 } else {
@@ -373,29 +439,31 @@ pub fn simulate_pool_path(pool: &PoolSpec, refi_rates: &[f64]) -> Result<Vec<Poo
                 let seas = p.seasonality[cal_month];
                 let cpr = (ri * age_ramp * burnout * seas).clamp(0.0, p.cpr_cap);
                 let pos_inc = (pool.wac - refi_rate).max(0.0) * (1.0 / 12.0);
-                cum_pos_inc += pos_inc;
+                self.incentive += pos_inc;
                 (cpr, burnout)
             }
             PrepayModel::HayreSCurve(p) => {
                 let inc = pool.wac - refi_rate - p.refi_thresh;
-                let sig = 1.0 / (1.0 + (-p.slope * inc).exp());
-                let ri = p.cpr_min + (p.cpr_max - p.cpr_min) * sig;
+                let ri = p.cpr_min + (p.cpr_max - p.cpr_min) / (1.0 + (-p.slope * inc).exp());
                 let age_ramp = ((age as f64) / p.seasoning_months).min(1.0);
                 let burnout =
-                    p.burn_floor + (1.0 - p.burn_floor) * (-p.burn_decay * cum_pos_inc).exp();
+                    p.burn_floor + (1.0 - p.burn_floor) * (-p.burn_decay * self.incentive).exp();
                 let seas = p.seasonality[cal_month];
                 let cpr = (ri * age_ramp * burnout * seas).clamp(0.0, p.cpr_cap);
                 let pos_inc = (pool.wac - refi_rate).max(0.0) * (1.0 / 12.0);
-                cum_pos_inc += pos_inc;
+                self.incentive += pos_inc;
                 (cpr, burnout)
             }
         };
 
         let smm = if rem == 1 { 0.0 } else { cpr_to_smm(cpr) };
-        let pmt_rate = scheduled_payment_rate(wac_m, rem);
         let sched_pmt = bal * pmt_rate;
         let gross_int = bal * wac_m;
-        let sched_prin = (sched_pmt - gross_int).clamp(0.0, bal);
+        let sched_prin = if rem == 1 {
+            bal
+        } else {
+            (sched_pmt - gross_int).clamp(0.0, bal)
+        };
         let rem_after_sched = (bal - sched_prin).max(0.0);
         let prepay_prin = rem_after_sched * smm;
         let total_prin = (sched_prin + prepay_prin).min(bal);
@@ -403,7 +471,8 @@ pub fn simulate_pool_path(pool: &PoolSpec, refi_rates: &[f64]) -> Result<Vec<Poo
         let total_cf = total_prin + interest;
         let end_bal = (bal - total_prin).max(0.0);
 
-        out.push(PoolMonthCashflow {
+        self.balance = end_bal;
+        PoolMonthCashflow {
             month: t + 1,
             cpr,
             smm,
@@ -415,9 +484,6 @@ pub fn simulate_pool_path(pool: &PoolSpec, refi_rates: &[f64]) -> Result<Vec<Poo
             interest,
             total_cashflow: total_cf,
             ending_balance: end_bal,
-        });
-        bal = end_bal;
+        }
     }
-
-    Ok(out)
 }

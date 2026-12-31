@@ -15,12 +15,13 @@ use mbsoas_core::{
 
 fn usage() -> &'static str {
     "Usage:
+  mbsoas attribution --curve gsw.csv --spreads results.json [--lags 6]
   mbsoas bench-bin <path.bin> [--threads N]
-  mbsoas pool [--wac 0.065] [--coupon 0.06] [--price 101.5] [--wam 360] [--wala 0]
-              [--agency fnma|fhlmc|gnma1|gnma2] [--prepay hayre|rr|psa] [--psa 1.5]
-              [--model hw|lmm] [--paths 256] [--threads 0] [--bump-bps 25]
-  mbsoas cmo  [--wac 0.065] [--coupon 0.06] [--wam 180] [--model hw|lmm] [--paths 128]
-  mbsoas prepay [--wac 0.065] [--coupon 0.06] [--wam 360] [--refi 0.052] [--prepay hayre|rr|psa] [--psa 1.5]"
+  mbsoas pool [--curve gsw.csv --date YYYY-MM-DD] [--wac 0.065] [--coupon 0.06] [--price 101.5] [--wam 360] [--wala 0]
+              [--agency fnma|fhlmc|gnma1|gnma2] [--prepay hayre|rr|psa|fixed] [--psa 1.5] [--cpr 0.06]
+              [--model hw|lmm] [--paths 256] [--threads 0] [--bump-bps 25] [--sigma 0.012] [--seed 42]
+  mbsoas cmo [--curve gsw.csv --date YYYY-MM-DD] [--prices PAC,SUP,Z,IO] [--wac 0.065] [--coupon 0.06] [--wam 180] [--model hw|lmm] [--paths 128]
+  mbsoas prepay [--wac 0.065] [--coupon 0.06] [--wam 360] [--refi 0.052] [--prepay hayre|rr|psa|fixed] [--psa 1.5] [--cpr 0.06]"
 }
 
 fn parse_flag_f64(args: &[String], name: &str, default: f64) -> Result<f64, String> {
@@ -29,7 +30,9 @@ fn parse_flag_f64(args: &[String], name: &str, default: f64) -> Result<f64, Stri
             .get(pos + 1)
             .ok_or_else(|| format!("missing value for {name}"))?;
         val.parse::<f64>()
-            .map_err(|_| format!("invalid f64 for {name}: {val}"))
+            .ok()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| format!("invalid f64 for {name}: {val}"))
     } else {
         Ok(default)
     }
@@ -57,14 +60,40 @@ fn parse_flag_str<'a>(args: &'a [String], name: &str, default: &'a str) -> Resul
     }
 }
 
-fn default_curve() -> Result<YieldCurve, String> {
-    YieldCurve::new(
+fn selected_curve(args: &[String]) -> Result<(YieldCurve, usize, String), String> {
+    let path = parse_flag_str(args, "--curve", "")?;
+    let date = parse_flag_str(args, "--date", "")?;
+    if !path.is_empty() {
+        let mut history = mbsoas_cli::read_history(Path::new(path))?;
+        let (day, curve) = if date.is_empty() {
+            history
+                .into_iter()
+                .rev()
+                .find_map(|(d, c)| c.map(|v| (d, v)))
+                .ok_or("no usable date")?
+        } else {
+            (
+                date.to_owned(),
+                history
+                    .remove(date)
+                    .flatten()
+                    .ok_or_else(|| format!("missing curve or missing endpoint yields on {date}"))?,
+            )
+        };
+        let start = day[5..7].parse::<usize>().map_err(|e| e.to_string())? % 12;
+        return Ok((curve, start, day));
+    }
+    if !date.is_empty() {
+        return Err("--date requires --curve".into());
+    }
+    let curve = YieldCurve::new(
         vec![0.25, 0.5, 1.0, 2.0, 3.0, 5.0, 7.0, 10.0, 20.0, 30.0],
         vec![
             0.041, 0.042, 0.042, 0.043, 0.044, 0.045, 0.046, 0.047, 0.049, 0.049,
         ],
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    Ok((curve, 0, String::new()))
 }
 
 fn parse_agency(s: &str) -> Result<AgencyType, String> {
@@ -78,10 +107,13 @@ fn parse_agency(s: &str) -> Result<AgencyType, String> {
     }
 }
 
-fn parse_prepay(s: &str, psa_mult: f64) -> Result<PrepayModel, String> {
+fn parse_prepay(s: &str, psa_mult: f64, args: &[String]) -> Result<PrepayModel, String> {
     match s.to_ascii_lowercase().as_str() {
         "hayre" => Ok(PrepayModel::HayreSCurve(HayreParams::default())),
         "rr" | "richard-roll" => Ok(PrepayModel::RichardRoll(RichardRollParams::default())),
+        "fixed" => Ok(PrepayModel::FixedCpr {
+            cpr: parse_flag_f64(args, "--cpr", 0.06)?,
+        }),
         "psa" => Ok(PrepayModel::Psa {
             multiplier: psa_mult,
         }),
@@ -89,10 +121,71 @@ fn parse_prepay(s: &str, psa_mult: f64) -> Result<PrepayModel, String> {
     }
 }
 
+fn validate_options(cmd: &str, args: &[String]) -> Result<(), String> {
+    let mut seen = std::collections::HashSet::new();
+    for pair in args.chunks(2) {
+        let option = pair[0].as_str();
+        let valid = match option {
+            "--curve" => matches!(cmd, "pool" | "cmo" | "attribution"),
+            "--spreads" | "--lags" => cmd == "attribution",
+            "--threads" => matches!(cmd, "pool" | "cmo" | "bench-bin"),
+            "--date" | "--model" | "--paths" | "--bump-bps" | "--agency" | "--sigma" | "--seed"
+            | "--refi-spread" => matches!(cmd, "pool" | "cmo"),
+            "--wac" | "--coupon" | "--wam" | "--wala" | "--prepay" | "--psa" | "--cpr" => {
+                matches!(cmd, "pool" | "cmo" | "prepay")
+            }
+            "--price" => cmd == "pool",
+            "--prices" => cmd == "cmo",
+            "--out" | "--refi" => cmd == "prepay",
+            _ => false,
+        };
+        if !valid || !seen.insert(option) {
+            return Err(format!("unknown or repeated {cmd} option {option}"));
+        }
+        if pair.len() != 2 || pair[1].is_empty() || pair[1].starts_with("--") {
+            return Err(format!("missing value for {option}"));
+        }
+    }
+    let model = parse_flag_str(args, "--prepay", "hayre")?.to_ascii_lowercase();
+    if (seen.contains("--psa") && model != "psa") || (seen.contains("--cpr") && model != "fixed") {
+        return Err("--psa requires --prepay psa and --cpr requires --prepay fixed".into());
+    }
+    if seen.contains("--sigma") && parse_flag_str(args, "--model", "hw")? != "hw" {
+        return Err("--sigma requires Hull-White".into());
+    }
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().collect();
     let cmd = args.get(1).map(String::as_str).unwrap_or("");
+    let offset = if cmd == "bench-bin" { 3 } else { 2 };
+    validate_options(cmd, args.get(offset..).unwrap_or_default())?;
     match cmd {
+        "attribution" => {
+            let sub = &args[2..];
+            let history = mbsoas_cli::read_history(Path::new(parse_flag_str(sub, "--curve", "")?))?;
+            let input =
+                fs::read(parse_flag_str(sub, "--spreads", "")?).map_err(|e| e.to_string())?;
+            let data: serde_json::Value =
+                serde_json::from_slice(&input).map_err(|e| e.to_string())?;
+            let rows = data["month_end"]
+                .as_object()
+                .ok_or("expected month_end object")?;
+            let mut spreads = std::collections::BTreeMap::new();
+            for (date, row) in rows {
+                spreads.insert(
+                    date.clone(),
+                    row["oas_bps"]
+                        .as_f64()
+                        .ok_or_else(|| format!("missing oas_bps on {date}"))?,
+                );
+            }
+            let fit =
+                mbsoas_cli::attribution(&history, &spreads, parse_flag_usize(sub, "--lags", 6)?)?;
+            println!("{fit}");
+            Ok(())
+        }
         "bench-bin" => {
             let path = args
                 .get(2)
@@ -121,7 +214,8 @@ fn run() -> Result<(), String> {
             let wala = parse_flag_usize(sub, "--wala", 0)?;
             let psa = parse_flag_f64(sub, "--psa", 1.5)?;
             let agency = parse_agency(parse_flag_str(sub, "--agency", "fnma")?)?;
-            let prepay = parse_prepay(parse_flag_str(sub, "--prepay", "hayre")?, psa)?;
+            let prepay = parse_prepay(parse_flag_str(sub, "--prepay", "hayre")?, psa, sub)?;
+            let (curve, start, date) = selected_curve(sub)?;
             let model_str = parse_flag_str(sub, "--model", "hw")?;
             let n_paths = parse_flag_usize(sub, "--paths", 256)?;
             let n_threads = parse_flag_usize(sub, "--threads", 0)?;
@@ -130,7 +224,7 @@ fn run() -> Result<(), String> {
             let rate_model = match model_str {
                 "hw" => RateModel::HullWhite(HullWhite1F {
                     mean_reversion: 0.05,
-                    sigma: 0.012,
+                    sigma: parse_flag_f64(sub, "--sigma", 0.012)?,
                 }),
                 "lmm" => RateModel::Lmm(LmmModel::default()),
                 other => return Err(format!("unknown rate model: {other}")),
@@ -141,17 +235,17 @@ fn run() -> Result<(), String> {
                 pass_through_coupon: coupon,
                 wam,
                 wala,
-                start_month_of_year: 0,
+                start_month_of_year: start,
                 agency,
                 prepay_model: prepay,
-                refi_spread: 0.014,
+                refi_spread: parse_flag_f64(sub, "--refi-spread", 0.014)?,
             };
-            let curve = default_curve()?;
+
             let mc = McConfig {
                 n_paths,
                 use_sobol: true,
                 antithetic: true,
-                seed: 42,
+                seed: parse_flag_usize(sub, "--seed", 42)? as u64,
                 n_threads,
             };
             let rep = evaluate_pool_risk(&pool, &curve, rate_model, &mc, price, bump_bps)
@@ -162,7 +256,7 @@ fn run() -> Result<(), String> {
                 krd_pairs.push(format!("\"{lbl}\": {val:.8}"));
             }
             println!(
-                "{{\n  \"base_mc_pv\": {:.8},\n  \"market_price\": {:.8},\n  \"z_spread_bps\": {:.8},\n  \"oas_bps\": {:.8},\n  \"oad\": {:.8},\n  \"oac\": {:.8},\n  \"wal_years\": {:.8},\n  \"mean_cpr\": {:.8},\n  \"mean_burnout\": {:.8},\n  \"krd_sum\": {:.8},\n  \"krd\": {{ {} }}\n}}",
+                "{{\n  \"curve_date\": \"{date}\",\n  \"base_mc_pv\": {:.8},\n  \"market_price\": {:.8},\n  \"z_spread_bps\": {:.8},\n  \"oas_bps\": {:.8},\n  \"oad\": {:.8},\n  \"oac\": {:.8},\n  \"wal_years\": {:.8},\n  \"mean_cpr\": {:.8},\n  \"mean_burnout\": {:.8},\n  \"krd_sum\": {:.8},\n  \"krd\": {{ {} }}\n}}",
                 rep.base_mc_pv,
                 rep.market_price,
                 rep.z_spread_bps,
@@ -182,13 +276,14 @@ fn run() -> Result<(), String> {
             let wac = parse_flag_f64(sub, "--wac", 0.065)?;
             let coupon = parse_flag_f64(sub, "--coupon", 0.060)?;
             let wam = parse_flag_usize(sub, "--wam", 180)?;
+            let (curve, start, date) = selected_curve(sub)?;
             let model_str = parse_flag_str(sub, "--model", "hw")?;
             let n_paths = parse_flag_usize(sub, "--paths", 128)?;
 
             let rate_model = match model_str {
                 "hw" => RateModel::HullWhite(HullWhite1F {
                     mean_reversion: 0.05,
-                    sigma: 0.012,
+                    sigma: parse_flag_f64(sub, "--sigma", 0.012)?,
                 }),
                 "lmm" => RateModel::Lmm(LmmModel::default()),
                 other => return Err(format!("unknown rate model: {other}")),
@@ -198,11 +293,15 @@ fn run() -> Result<(), String> {
                 wac,
                 pass_through_coupon: coupon,
                 wam,
-                wala: 0,
-                start_month_of_year: 0,
-                agency: AgencyType::Fnma,
-                prepay_model: PrepayModel::HayreSCurve(HayreParams::default()),
-                refi_spread: 0.014,
+                wala: parse_flag_usize(sub, "--wala", 0)?,
+                start_month_of_year: start,
+                agency: parse_agency(parse_flag_str(sub, "--agency", "fnma")?)?,
+                prepay_model: parse_prepay(
+                    parse_flag_str(sub, "--prepay", "hayre")?,
+                    parse_flag_f64(sub, "--psa", 1.5)?,
+                    sub,
+                )?,
+                refi_spread: parse_flag_f64(sub, "--refi-spread", 0.014)?,
             };
             let cmo = CmoStructure {
                 tranches: vec![
@@ -231,16 +330,35 @@ fn run() -> Result<(), String> {
                     },
                 ],
             };
-            let curve = default_curve()?;
+
             let mc = McConfig {
                 n_paths,
                 use_sobol: true,
                 antithetic: true,
-                seed: 42,
-                n_threads: 0,
+                seed: parse_flag_usize(sub, "--seed", 42)? as u64,
+                n_threads: parse_flag_usize(sub, "--threads", 0)?,
             };
-            let reps = evaluate_cmo_tranches(&pool, &cmo, &curve, rate_model, &mc, None, 25.0)
-                .map_err(|e| e.to_string())?;
+            let prices = if sub.iter().any(|a| a == "--prices") {
+                Some(
+                    parse_flag_str(sub, "--prices", "")?
+                        .split(',')
+                        .map(|v| v.parse::<f64>())
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| e.to_string())?,
+                )
+            } else {
+                None
+            };
+            let reps = evaluate_cmo_tranches(
+                &pool,
+                &cmo,
+                &curve,
+                rate_model,
+                &mc,
+                prices.as_deref(),
+                parse_flag_f64(sub, "--bump-bps", 25.0)?,
+            )
+            .map_err(|e| e.to_string())?;
             let mut items = Vec::new();
             for r in reps {
                 let mut krd_pairs = Vec::new();
@@ -248,7 +366,7 @@ fn run() -> Result<(), String> {
                     krd_pairs.push(format!("\"{lbl}\": {val:.8}"));
                 }
                 items.push(format!(
-                    "  {{\"tranche\": \"{}\", \"pv\": {:.6}, \"z_spread_bps\": {:.6}, \"oas_bps\": {:.6}, \"oad\": {:.6}, \"oac\": {:.6}, \"wal_years\": {:.6}, \"mean_cpr\": {:.6}, \"mean_burnout\": {:.6}, \"krd_sum\": {:.6}, \"krd\": {{ {} }}}}",
+                    "  {{\"curve_date\": \"{date}\", \"tranche\": \"{}\", \"pv\": {:.6}, \"z_spread_bps\": {:.6}, \"oas_bps\": {:.6}, \"oad\": {:.6}, \"oac\": {:.6}, \"wal_years\": {:.6}, \"mean_cpr\": {:.6}, \"mean_burnout\": {:.6}, \"krd_sum\": {:.6}, \"krd\": {{ {} }}}}",
                     r.name,
                     r.base_mc_pv,
                     r.z_spread_bps,
@@ -272,7 +390,7 @@ fn run() -> Result<(), String> {
             let wam = parse_flag_usize(sub, "--wam", 360)?;
             let refi = parse_flag_f64(sub, "--refi", 0.052)?;
             let psa = parse_flag_f64(sub, "--psa", 1.5)?;
-            let prepay = parse_prepay(parse_flag_str(sub, "--prepay", "hayre")?, psa)?;
+            let prepay = parse_prepay(parse_flag_str(sub, "--prepay", "hayre")?, psa, sub)?;
             let out_path = args
                 .iter()
                 .position(|a| a == "--out")
@@ -283,12 +401,13 @@ fn run() -> Result<(), String> {
                 wac,
                 pass_through_coupon: coupon,
                 wam,
-                wala: 0,
+                wala: parse_flag_usize(sub, "--wala", 0)?,
                 start_month_of_year: 0,
                 agency: AgencyType::Fnma,
                 prepay_model: prepay,
                 refi_spread: 0.014,
             };
+            pool.validate().map_err(|e| e.to_string())?;
             let cfs = simulate_pool_path(&pool, &vec![refi; wam]).map_err(|e| e.to_string())?;
             let mut lines = vec![
                 "month,cpr,smm,burnout,beg_bal,sched_prin,prepay_prin,interest,total_cf,end_bal"

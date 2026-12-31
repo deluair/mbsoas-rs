@@ -148,6 +148,9 @@ def main() -> None:
 
     if args.check:
         manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+        scale = DATA_DIR / "mbsoas_scale.bin"
+        if not scale.exists():
+            write_fixture(scale, *specs[-1][1:])
         for entry in manifest["files"]:
             fp = DATA_DIR.parent / entry["file"]
             raw = fp.read_bytes()

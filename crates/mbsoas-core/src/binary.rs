@@ -120,10 +120,8 @@ fn read_f64_vec(buf: &[u8], off: &mut usize, count: usize) -> Result<Vec<f64>> {
         MbsError::BinaryFormatError("unexpected EOF in MBSOAS01 payload".to_string())
     })?;
     let mut out = Vec::with_capacity(count);
-    for chunk in slice.chunks_exact(8) {
-        let mut arr = [0u8; 8];
-        arr.copy_from_slice(chunk);
-        let v = f64::from_le_bytes(arr);
+    for &chunk in slice.as_chunks::<8>().0 {
+        let v = f64::from_le_bytes(chunk);
         if !v.is_finite() {
             return Err(MbsError::BinaryFormatError(
                 "non-finite f64 value in MBSOAS01 payload".to_string(),

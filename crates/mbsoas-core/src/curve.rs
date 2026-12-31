@@ -64,6 +64,9 @@ impl YieldCurve {
 
     /// Interpolated continuous zero rate `z(t)` at maturity `t` (years).
     pub fn zero_rate(&self, t: f64) -> f64 {
+        if t.is_nan() {
+            return f64::NAN;
+        }
         if t <= self.tenors[0] {
             return self.zero_rates[0];
         }
@@ -103,13 +106,14 @@ impl YieldCurve {
         if t2 <= t1 {
             return self.inst_forward(t1);
         }
-        let p1 = self.discount_factor(t1).max(1e-300);
-        let p2 = self.discount_factor(t2).max(1e-300);
-        (p1 / p2 - 1.0) / (t2 - t1)
+        (self.zero_rate(t2) * t2 - self.zero_rate(t1) * t1).exp_m1() / (t2 - t1)
     }
 
     /// Semiannual par swap / Treasury yield of maturity `maturity_years` starting at `t0`.
     pub fn par_rate(&self, t0: f64, maturity_years: f64) -> f64 {
+        if !t0.is_finite() || !maturity_years.is_finite() || maturity_years <= 0.0 {
+            return f64::NAN;
+        }
         let n_semi = ((maturity_years * 2.0).round() as usize).max(1);
         let dt = 0.5;
         let p_start = self.discount_factor(t0).max(1e-300);

@@ -1,55 +1,76 @@
 # mbsoas-rs
 
-High-speed Agency MBS/CMO path-dependent prepayment and Monte Carlo Option-Adjusted Spread (OAS) engine in Pure Rust (`std`-only, `#![forbid(unsafe_code)]`, zero external dependencies) paired with a standalone Apple Silicon ARM64+NEON Mach-O kernel (`16.25 KiB`, zero `libc`, zero `libm`).
+Price a level-pay agency mortgage pool or a CMO waterfall against a dated Treasury curve. The Rust core projects borrower cashflows, solves for option-adjusted spread (OAS) and zero-volatility spread (Z-spread), then reprices at fixed OAS for duration, convexity and ten key-rate durations.
 
-Replaces Bloomberg OAS1/YieldBook/PolyPaths mortgage prepayment, stochastic rate simulation, Brent OAS, Z-spread, OAD, negative convexity (OAC), and 10-bucket Key-Rate Duration workflows with Class A numerical parity (`max_abs_diff = 2.30e-11`, `max_rel_diff = 1.05e-11`).
+## Treasury data and model results
 
-## Features & Analytics Surface
+The [Federal Reserve nominal yield curve](https://www.federalreserve.gov/data/nominal-yield-curve.htm) is a fitted off-the-run Treasury curve. The [committed extract](data/gsw.csv) has 7,035 dated rows, including 6,744 complete curves and 291 dates without yields. The [manifest](data/MANIFEST.md) identifies the source vintage, fields and hashes.
 
-- **Path-Dependent Prepayment Models (`crates/mbsoas-core/src/prepay.rs`):**
-  - **PSA Benchmarks (`0%`–`500%+` PSA)** & Fixed CPR with exact `SMM = 1 - (1 - CPR)^(1/12)` conversion and scheduled level-pay mortgage amortization.
-  - **Richard & Roll (1989) Arctan** & **Hayre Logistic S-Curve** refinancing incentive (`CPR = min(cap, RI * AgeRamp * Burnout * Seasonality)`), 30-month seasoning ramp, path-dependent cumulative incentive & factor burnout tracking, and 12-month US housing-turnover seasonality multipliers.
-  - **Agency Payment Delay Conventions:** FNMA/FHLMC (54 stated / 24 effective delay days), FHLMC Legacy PC (75 / 45 days), GNMA I (45 / 15 days), and GNMA II (50 / 20 days).
-- **Stochastic Rate Models (`crates/mbsoas-core/src/rates.rs`):**
-  - **1-Factor Hull-White** exact analytical & trinomial-calibrated curve-fitting short-rate simulation with closed-form `P(t, T | r_t)` 10Y benchmark mortgage rate projection.
-  - **LIBOR Market Model (LMM)** lognormal forward-rate Monte Carlo over 360 monthly steps with Rebonato hump volatility, exponential correlation factorization, and predictor-corrector spot-measure log-Euler integration.
-  - **Sobol QMC + Antithetic Variates** up to 1,111 dimensions via primitive GF(2) polynomials and multi-threaded `std::thread::scope` execution.
-- **CMO Tranche Waterfalls (`crates/mbsoas-core/src/cmo.rs`):**
-  - Sequential Pay (with Z-accrual tranches), Planned Amortization Class (PAC) PSA collar bands + Companion/Support tranches, IO/PO strips, and capped/floored Floater/Inverse Floater tranches.
-- **OAS, Z-Spread, OAD, Negative Convexity & KRD (`crates/mbsoas-core/src/valuation.rs`):**
-  - Brent/Secant root-finding for stochastic **OAS** and deterministic **Z-spread**, central-bump **OAD** and **OAC**, Weighted Average Life (**WAL**), and 10-bucket **Key-Rate Durations** (`3M, 6M, 1Y, 2Y, 3Y, 5Y, 7Y, 10Y, 20Y, 30Y`) using partition-of-unity tent shifts (`sum(KRD) ≈ OAD`).
-- **Apple Silicon ARM64+NEON Mach-O Kernel (`silicon/kernel_mbsoas.py`):**
-  - Emits `build/silicon_mbsoas` (`16,635` bytes, `1,164` instructions, `130` 128-bit NEON `.2d` instructions including `fmla.2d`/`fmls.2d` and `movi.2d #0`, vectorized 2-wide `_exp_2d` and `_log_2d`, direct `svc #0x80` XNU syscalls, `CNTVCT_EL0` timing, empty `nm -u`, valid ad-hoc `LC_CODE_SIGNATURE`, NaN-safe `fcmp` branches).
+Continuously compounded zero yields in percent, rounded to four decimal places from the daily data.
 
-## Measured Scale Benchmark (`mbsoas_scale`, Apple M5)
+| Observation | Date | 1Y | 10Y | 30Y |
+|---|---|---:|---:|---:|
+| First | 2000-01-03 | 6.1055 | 6.7992 | 6.4720 |
+| Highest 10Y | 2000-01-12 | 6.1805 | 6.8682 | 6.5505 |
+| Lowest 10Y | 2020-08-04 | 0.1335 | 0.5202 | 1.3765 |
+| Last | 2026-12-18 | 4.7105 | 5.0185 | 5.5474 |
 
-Workload: `1,024` stochastic Hull-White 1F paths x `360` monthly steps (`368,640` base + `737,280` bumped path-months, Hayre S-curve + burnout + seasoning + seasonality, Brent OAS root-finding, OAD, negative convexity OAC, and WAL; `benchmarks/results.json`):
+The historical exercise reprices the **same new 360-month FNMA pool** on each month's last available curve. Face is 100, dirty price 101.50, WAC 6.5%, investor coupon 6% and the refinancing spread 140 bp. These are scenario assumptions. Only the Treasury inputs are empirical. The last month ends at the extract cutoff.
 
-| Engine | Threads | Median (ms) | Peak RSS (MiB) | Speedup vs Python | Speedup vs C `-O3` |
-|---|---:|---:|---:|---:|---:|
-| Pure Rust `std`-only (`mbsoas bench-bin`) | 10 (`std::thread::scope`) | 31.3663 | 18.984 | 6.85x | 2.72x |
-| Raw ARM64+NEON Mach-O (`build/silicon_mbsoas`) | 1 | 57.9637 | 18.281 | 3.71x | 1.47x |
-| C `-O3 -mcpu=native -lm` (`build/c_mbsoas`) | 1 | 85.353 | 12.781 | 2.52x | 1.00x |
-| Python NumPy vectorized loop | 1 | 214.8399 | 46.125 | 1.00x | 0.40x |
+| Curve date | Zero-OAS PV | OAS (bp) | Mean CPR | WAL (years) | OAD (years) | OAC (years²) |
+|---|---:|---:|---:|---:|---:|---:|
+| 2000-01-31 | 92.5054 | -142.63 | 9.51% | 10.24 | 5.32 | -116.79 |
+| 2020-08-31 | 118.6251 | 494.38 | 18.36% | 3.56 | 3.26 | 1.97 |
+| 2026-12-18 | 101.4687 | -0.62 | 11.28% | 7.45 | 4.70 | -131.84 |
 
-- **Single-threaded Silicon vs C `-O3`:** `1.47x` faster than strict IEEE-754 `clang -O3 -mcpu=native -lm` (`57.9637 ms` vs `85.353 ms`).
-- **Class A Numerical Parity (`mbsoas_scale`):** `max_abs_diff = 2.300e-11`, `max_rel_diff = 1.050e-11` across Silicon ARM64+NEON, C `-O3`, and Pure Rust.
+In August 2020 the model projects faster refinancing and a shorter life than in January 2000. Holding the price fixed requires a larger spread to discount those cashflows. Convexity was negative on 316 of 324 dates with a 100 bp central bump. [All monthly outputs](benchmarks/results.json) include both shifted prices and the fitted price. Mean CPR is the unweighted average across projected months and paths.
 
-## Usage
-
-### Rust CLI
+## Run locally
 
 ```bash
-cargo build --release
-./target/release/mbsoas bench-bin data/mbsoas_parity.bin
-./target/release/mbsoas pool --wac 0.065 --coupon 0.060 --price 101.5 --wam 360 --agency fnma --prepay hayre --model hw --paths 256
-./target/release/mbsoas pool --wac 0.065 --coupon 0.060 --price 101.5 --wam 360 --model lmm --paths 256
-./target/release/mbsoas cmo --wac 0.065 --coupon 0.060 --wam 180 --model hw --paths 128
-./target/release/mbsoas prepay --wac 0.06 --coupon 0.055 --wam 360 --prepay psa --psa 1.5
+cargo build --release --locked
+target/release/mbsoas pool --curve data/gsw.csv --date 2026-12-18 --paths 256 --bump-bps 100
+target/release/mbsoas pool --curve data/gsw.csv --date 2026-12-18 --model lmm --paths 64 --agency gnma2 --prepay rr
+target/release/mbsoas cmo --curve data/gsw.csv --paths 128 --prices 55,25,20,0.75
+target/release/mbsoas prepay --wam 360 --prepay psa --psa 1.5
+target/release/mbsoas prepay --wam 180 --prepay fixed --cpr 0.08
+target/release/mbsoas attribution --curve data/gsw.csv --spreads benchmarks/results.json --lags 6
 ```
 
-### Local Verification
+- Supply a GSW CSV or a JSON array of objects with `Date` (YYYY-MM-DD) and `SVENY01` through `SVENY30` in percentage points. The reader accepts quoted CSV, the Fed preamble, JSON null and missing markers including NA and NaN. It requires both endpoint yields and interpolates missing interior knots linearly in zero rates. Extrapolation below one year and beyond 30 years is flat.
+- `--date` selects exactly one curve. Omit it for the latest usable date. Seasonality starts the following calendar month. Without `--curve`, the CLI uses its original illustrative curve and a January start.
+- CLI coupon, WAC, volatility, CPR and refinancing spreads are decimals. A PSA multiplier of 1.5 means 150% PSA. Agency choices are `fnma`, `fhlmc`, `fhlmc-pc`, `gnma1` and `gnma2`. The program discounts the additional payment delay on an actual/365 basis.
+- The example CMO takes total dirty prices in PAC, support, Z and IO order. Without prices each tranche is valued at its own zero-spread PV. Use [CmoStructure](crates/mbsoas-core/src/cmo.rs) for custom sequential, PAC, support, Z, IO, PO, floater and inverse-floater priorities.
+- [mbsoas-core](crates/mbsoas-core/src/lib.rs) uses only the Rust standard library and forbids unsafe code. The CLI package supplies CSV/JSON parsing and the regression dependencies.
+
+## Same-host benchmark
+
+Measured on 2026-12-31 UTC on an Apple M5 Max with 18 logical CPUs and 36 GiB RAM. Each engine ran one warm-up and nine timed iterations in-process. Both native engines used 18 workers, two valuation dates per work item. Rust used `-C target-cpu=native`, release level 3, fat LTO and one codegen unit. C used `clang -O3 -mcpu=native` and pthreads. Python used vectorized NumPy with SciPy Brent solves. Rscript was unavailable.
+
+| Engine | Median ms | Reference time / Rust time | Mean OAS checksum (bp) | Max absolute error vs Rust |
+|---|---:|---:|---:|---:|
+| Rust | 78.926958 | 1.000x | 199.170059202839 | 0.000000e+00 |
+| Clang C | 106.275000 | 1.346x | 199.170059202840 | 5.464074e-11 |
+| NumPy / SciPy | 1356.955250 | 17.193x | 199.170059202839 | 2.083311e-11 |
+
+The kernel processes 324 dates × 256 paths × 360 months × 3 curves = **89,579,520 path-months**. Timing includes worker launch, Hayre-style prepayment, amortization, discounting, spread calibration, bumped pricing, OAD, OAC, WAL, CPR and burnout. Rust uses a continued fraction for CPR conversion through 65% and a log1p/expm1 fallback above it. C and Python use log1p/expm1 directly.
+
+All engines consume the same precomputed Hull-White paths and delay factors. File I/O, process startup, path generation, Z-spread, key-rate and tranche valuations, and regression are outside the timer. The runner compares ten outputs per date after timing, with a maximum absolute difference across engine pairs of 6.441070e-11 (Clang versus Python). The receipt includes raw times, tool versions, SHA-256 hashes and metric-level errors. This comparison measures a shared pricing kernel. It establishes no parity with commercial systems or independent rate simulators.
+
+## Model and inference limits
+
+The Hull-White run uses mean reversion 0.05, volatility 0.012 and digitally shifted antithetic Sobol draws with seed 42. Monthly OU transitions use conditional bridge discounting. Refinancing uses a semiannual 10-year par benchmark plus a spread. The logistic and Richard-Roll-style arctangent models include loan age, accumulated refinancing incentive and monthly turnover. The coefficients are assumptions without loan-level calibration. Defaults, loss severity, servicing advances and deal-specific triggers are outside the model.
+
+The lognormal forward model requires positive initial forwards, including on bumped curves. It uses a normalized low-rank correlation projection. The PAC schedule scales the smaller monthly principal of two PSA boundary paths. Interest is paid in deal order, with funded Z interest diverted to principal. Residual interest and unpaid interest are not carried forward. Key-rate durations can sum to a different value from parallel duration at finite bump sizes.
+
+The attribution command fits changes in model OAS to an intercept and changes in 1Y, 10Y and 30Y zero yields, all in basis points. It accepts a JSON `month_end` object keyed by consecutive observation dates with an `oas_bps` field per date. On 323 changes, the 10Y coefficient was -0.9211 with a six-lag Bartlett HAC standard error of 0.0413. This describes the fixed-price exercise. These errors do not measure Monte Carlo uncertainty or predict market spreads.
+
+The SVD fit rejects rank deficiency and reports conditioning, leverage, HC0–HC3, HAC, [calendar-year cluster adjustments](https://jepusto.github.io/clubSandwich/reference/vcovCR.html) and a 999-draw Rademacher wild cluster bootstrap. CRV1 uses G/(G−1) on the covariance. CRV2 and CRV3 adjust each cluster's residuals by the inverse square root and inverse of its residual-maker block, respectively.
+
+## Local verification
 
 ```bash
 ./scripts/verify.sh
 ```
+
+The full gate targets Apple Silicon macOS with Rust, Clang, Xcode command line tools, Python and uv. It reproduces the legacy Mach-O kernel and synthetic fixture checks, runs release tests, reruns the empirical benchmark and checks the saved receipt and timing table. The large legacy fixture is regenerated locally if missing. Run `uv run --python 3.12 --with numpy==2.6.0 --with scipy==1.18.1 python benchmarks/run_benchmarks.py` to replace the receipt after a deliberate remeasurement. Update the table to match before verification.

@@ -4,8 +4,7 @@
 use crate::curve::YieldCurve;
 use crate::error::{MbsError, Result};
 
-/// Standard normal inverse CDF using Acklam's rational approximation (max error < 1.15e-9)
-/// plus one Halley refinement step for full IEEE-754 double precision.
+/// Standard normal inverse CDF using Acklam's rational approximation.
 pub fn norm_inv_cdf(p_in: f64) -> f64 {
     let p = p_in.clamp(1e-15, 1.0 - 1e-15);
 
@@ -128,14 +127,14 @@ impl SobolSequence {
                     "insufficient GF(2) primitive polynomials for dim={dim}"
                 )));
             }
-            for (d_idx, (deg, poly_mask)) in polys.into_iter().enumerate() {
+            let mut init = Xoshiro256Pp::from_seed(0);
+            for (deg, poly_mask) in polys {
                 let mut v = [0u32; 32];
                 for (i, slot) in v.iter_mut().enumerate().take(deg) {
                     // Varied odd initial direction integers 1 <= m_i < 2^(i+1) to prevent
                     // small-N high-dimensional correlation collapse across dimensions.
                     let limit = 1u32 << i;
-                    let h = ((d_idx as u32).wrapping_add(1)).wrapping_mul(2_654_435_761)
-                        ^ ((i as u32).wrapping_add(1)).wrapping_mul(2_246_822_519);
+                    let h = (init.next_u64() >> 32) as u32;
                     let m_i = ((h % limit) * 2) + 1;
                     *slot = m_i << (31 - i);
                 }
@@ -279,14 +278,14 @@ impl HullWhite1F {
     pub fn b_coeff(&self, t: f64, big_t: f64) -> f64 {
         let tau = (big_t - t).max(0.0);
         let a = self.mean_reversion;
-        (1.0 - (-a * tau).exp()) / a
+        (-(-a * tau).exp_m1()) / a
     }
 
     /// Deterministic curve-fitting shift `alpha(t) = f(0, t) + (sigma^2 / (2 a^2)) * (1 - exp(-a t))^2`.
     pub fn alpha(&self, curve: &YieldCurve, t: f64) -> f64 {
         let a = self.mean_reversion;
         let s = self.sigma;
-        let e = 1.0 - (-a * t).exp();
+        let e = -(-a * t).exp_m1();
         curve.inst_forward(t) + (s * s / (2.0 * a * a)) * e * e
     }
 
@@ -302,7 +301,7 @@ impl HullWhite1F {
         let b = self.b_coeff(t, big_t);
         let a = self.mean_reversion;
         let s = self.sigma;
-        let var_adj = (s * s / (4.0 * a)) * (1.0 - (-2.0 * a * t).exp()) * b * b;
+        let var_adj = (s * s / (4.0 * a)) * (-(-2.0 * a * t).exp_m1()) * b * b;
         let ln_a = (p0_big_t / p0_t).ln() + b * f0_t - var_adj;
         (ln_a - b * r_t).exp()
     }
@@ -330,7 +329,9 @@ impl HullWhite1F {
         if dr <= 1e-12 {
             return 0.0;
         }
-        let j_max = ((0.184 / (a * dt)).ceil() as isize).max(10);
+        let j_max = ((0.184 / (a * dt)).ceil() as isize)
+            .max(10)
+            .min(n_months as isize + 1);
         let mut q = vec![0.0_f64; (2 * j_max + 1) as usize];
         q[j_max as usize] = 1.0;
 
@@ -404,7 +405,7 @@ pub struct LmmModel {
     pub d: f64,
     /// Correlation decay speed `beta >= 0` across forward maturities.
     pub corr_beta: f64,
-    /// Number of PCA / Cholesky factors (`1..=12`, default `4`).
+    /// Number of anchor factors (`1..=16`, default `3`).
     pub n_factors: usize,
 }
 
@@ -453,15 +454,12 @@ impl LmmModel {
         ((self.a + self.b * tau) * (-self.c * tau).exp() + self.d).max(0.01)
     }
 
-    /// Factor loadings `[n_rates x n_factors]` from rank-`k` Jacobi eigendecomposition of exponential correlation.
+    /// Factor loadings `[n_rates x n_factors]` from normalized Nyström projection of exponential correlation.
     fn factor_loadings(&self, n_rates: usize) -> Vec<Vec<f64>> {
         let dt = 1.0 / 12.0;
         let k_fac = self.n_factors.min(n_rates).max(1);
-        // Deterministic multi-factor exponential-correlation projection:
-        // Use symmetric rank-k Gram-Schmidt on trigonometric basis + Cholesky normalization
-        // so rows have exact unit L2 norm (variance = 1) and approximate exp(-beta * |t_i - t_j|).
         let mut loadings = vec![vec![0.0_f64; k_fac]; n_rates];
-        if k_fac == 1 {
+        if k_fac == 1 || self.corr_beta == 0.0 {
             for row in &mut loadings {
                 row[0] = 1.0;
             }
@@ -538,7 +536,7 @@ pub struct McConfig {
     pub use_sobol: bool,
     /// Pair paths with antithetic variates `-Z` (`true` recommended).
     pub antithetic: bool,
-    /// Deterministic PRNG seed when `use_sobol == false`.
+    /// Seed for Sobol digital shifts and pseudorandom draws.
     pub seed: u64,
     /// Worker thread count (`0` = auto-detect via `available_parallelism`).
     pub n_threads: usize,
@@ -565,7 +563,8 @@ pub struct RatePaths {
     pub n_months: usize,
     /// Annualized short rate `r_t` over each month `[t * n_paths + p]`.
     pub short_rates: Vec<f64>,
-    /// Cumulative integrated short rate `int_0^{t_m} r_s ds` at end of month `m` `[t * n_paths + p]`.
+    /// Negative log discount at month end `[t * n_paths + p]`.
+    /// Hull-White integrates out the OU bridge between successive observations.
     pub cum_short_rates: Vec<f64>,
     /// Pathwise 10Y benchmark Treasury/swap yield `[t * n_paths + p]`.
     pub refi_bench_rates: Vec<f64>,
@@ -592,7 +591,12 @@ pub fn simulate_rate_paths(
     }
 
     let n_paths = cfg.n_paths;
-    let total = n_months * n_paths;
+    let total = n_months
+        .checked_mul(n_paths)
+        .filter(|&n| {
+            n <= isize::MAX as usize / (16 * size_of::<f64>()) && n_paths <= u32::MAX as usize
+        })
+        .ok_or_else(|| MbsError::InvalidInput("path dimensions overflow".into()))?;
     let mut short_rates = vec![0.0_f64; total];
     let mut cum_short_rates = vec![0.0_f64; total];
     let mut refi_bench_rates = vec![0.0_f64; total];
@@ -611,20 +615,32 @@ pub fn simulate_rate_paths(
             let s = hw.sigma;
             let decay = (-a * dt).exp();
             let std_x = if s > 0.0 {
-                s * ((1.0 - (-2.0 * a * dt).exp()) / (2.0 * a)).sqrt()
+                s * ((-(-2.0 * a * dt).exp_m1()) / (2.0 * a)).sqrt()
             } else {
                 0.0
             };
 
             let mut alphas = Vec::with_capacity(n_months);
             let mut step_df_adj = Vec::with_capacity(n_months);
+            let mut bonds = Vec::with_capacity(n_months);
+            // Conditional mean of the OU integral given its two endpoints.
+            // Bridge variance cancels against the deterministic curve fit.
+            let bridge = (0.5 * a * dt).tanh() / a;
+            let mut weight = 1.0;
             for m in 0..n_months {
                 let t = (m as f64) * dt;
                 alphas.push(hw.alpha(curve, t));
                 let p0 = curve.discount_factor(t).max(1e-300);
                 let p1 = curve.discount_factor(t + dt).max(1e-300);
-                // Base deterministic integrated forward rate over [t, t+dt]
-                step_df_adj.push((p0 / p1).ln());
+                // Half the increment in variance of the accumulated conditional mean.
+                step_df_adj.push((p0 / p1).ln() + 0.5 * (std_x * bridge * weight).powi(2));
+                weight = 2.0 + decay * weight;
+                let row: [(f64, f64); 20] = std::array::from_fn(|i| {
+                    let mat = t + 0.5 * (i + 1) as f64;
+                    let base = hw.discount_bond(curve, t, mat, alphas[m]);
+                    (base, hw.b_coeff(t, mat))
+                });
+                bonds.push(row);
             }
 
             let normals = generate_normals(half_n, n_months, cfg)?;
@@ -653,10 +669,11 @@ pub fn simulate_rate_paths(
                     let pair_start = tid * chunk_pairs;
                     let normals_ref = &normals;
                     let alphas_ref = &alphas;
+                    let bond_ref = &bonds;
                     let step_adj_ref = &step_df_adj;
                     scope.spawn(move || {
                         let stride = if cfg.antithetic { 2 } else { 1 };
-                        let n_local_pairs = sc.len() / (stride * n_months);
+                        let n_local_pairs = sc.len().div_ceil(stride * n_months);
                         for lp in 0..n_local_pairs {
                             let pair_idx = pair_start + lp;
                             let z_slice =
@@ -671,15 +688,20 @@ pub fn simulate_rate_paths(
                                 let mut x = 0.0_f64;
                                 let mut cum_r = 0.0_f64;
                                 for m in 0..n_months {
-                                    let t = (m as f64) * dt;
                                     let r_t = alphas_ref[m] + x;
-                                    let bench = hw.par_10y_rate(curve, t, r_t);
-                                    let r_mid_adj = step_adj_ref[m] + x * dt;
-                                    cum_r += r_mid_adj;
+                                    let mut annuity = 0.0;
+                                    let mut end = 0.0;
+                                    for &(base, b) in &bond_ref[m] {
+                                        end = base * (-b * x).exp();
+                                        annuity += 0.5 * end;
+                                    }
+                                    let bench = ((1.0 - end) / annuity).max(1e-4);
+                                    let next = x * decay + std_x * sign * z_slice[m];
+                                    cum_r += step_adj_ref[m] + bridge * (x + next);
                                     sc[off + m] = r_t;
                                     cc[off + m] = cum_r;
                                     bc[off + m] = bench;
-                                    x = x * decay + std_x * sign * z_slice[m];
+                                    x = next;
                                 }
                             }
                         }
@@ -706,7 +728,14 @@ pub fn simulate_rate_paths(
             for k in 0..n_fwd {
                 let t0 = (k as f64) * dt;
                 let t1 = t0 + dt;
-                l0.push(curve.forward_rate(t0, t1).max(1e-4));
+                let fwd = curve.forward_rate(t0, t1);
+                if !fwd.is_finite() || fwd <= 0.0 {
+                    return Err(MbsError::InvalidInput(format!(
+                        "lognormal LMM requires positive forwards (month {}), use Hull-White",
+                        k + 1
+                    )));
+                }
+                l0.push(fwd);
             }
             let dim_per_path = n_months * k_fac;
             let normals = generate_normals(half_n, dim_per_path, cfg)?;
@@ -717,6 +746,7 @@ pub fn simulate_rate_paths(
             let mut pair_bench = vec![0.0_f64; n_paths * n_months];
             let chunk_pairs = half_n.div_ceil(threads);
             let sqrt_dt = dt.sqrt();
+            let vols: Vec<_> = (0..n_fwd).map(|k| lmm.inst_vol(k as f64 * dt)).collect();
 
             std::thread::scope(|scope| {
                 let s_chunks: Vec<&mut [f64]> = pair_short
@@ -736,9 +766,10 @@ pub fn simulate_rate_paths(
                     let normals_ref = &normals;
                     let l0_ref = &l0;
                     let load_ref = &loadings;
+                    let vols = &vols;
                     scope.spawn(move || {
                         let stride = if cfg.antithetic { 2 } else { 1 };
-                        let n_local_pairs = sc.len() / (stride * n_months);
+                        let n_local_pairs = sc.len().div_ceil(stride * n_months);
                         let mut l_curr = vec![0.0_f64; n_fwd];
                         let mut l_pred = vec![0.0_f64; n_fwd];
                         let mut mu_buf = vec![0.0_f64; n_fwd];
@@ -777,12 +808,11 @@ pub fn simulate_rate_paths(
 
                                     if m + 1 < n_months {
                                         let z_step = &z_slice[m * k_fac..(m + 1) * k_fac];
-                                        let t_now = (m as f64) * dt;
+
                                         // Spot-measure drift accumulation (forward k = m+1..n_fwd)
-                                        let mut acc_f = vec![0.0_f64; k_fac];
+                                        let mut acc_f = [0.0_f64; 16];
                                         for k in (m + 1)..n_fwd {
-                                            let tau = (k as f64) * dt - t_now;
-                                            let sig = lmm.inst_vol(tau);
+                                            let sig = vols[k - m];
                                             let weight =
                                                 (dt * l_curr[k] * sig) / (1.0 + dt * l_curr[k]);
                                             let mut dot = 0.0;
@@ -791,25 +821,19 @@ pub fn simulate_rate_paths(
                                                 dot += load_ref[k][f] * acc_f[f];
                                             }
                                             mu_buf[k] = sig * dot;
-                                        }
-                                        // Predictor step
-                                        for k in (m + 1)..n_fwd {
-                                            let tau = (k as f64) * dt - t_now;
-                                            let sig = lmm.inst_vol(tau);
+                                            // Predictor step
                                             let mut dw = 0.0;
                                             for f in 0..k_fac {
                                                 dw += load_ref[k][f] * sign * z_step[f];
                                             }
                                             let step_log = (mu_buf[k] - 0.5 * sig * sig) * dt
                                                 + sig * sqrt_dt * dw;
-                                            l_pred[k] =
-                                                (l_curr[k] * step_log.exp()).clamp(1e-5, 1.0);
+                                            l_pred[k] = l_curr[k] * step_log.exp();
                                         }
                                         // Corrector drift at predicted rates
                                         acc_f.fill(0.0);
                                         for k in (m + 1)..n_fwd {
-                                            let tau = (k as f64) * dt - t_now;
-                                            let sig = lmm.inst_vol(tau);
+                                            let sig = vols[k - m];
                                             let weight =
                                                 (dt * l_pred[k] * sig) / (1.0 + dt * l_pred[k]);
                                             let mut dot = 0.0;
@@ -824,8 +848,7 @@ pub fn simulate_rate_paths(
                                             }
                                             let step_log = (mu_mid - 0.5 * sig * sig) * dt
                                                 + sig * sqrt_dt * dw;
-                                            l_curr[k] =
-                                                (l_curr[k] * step_log.exp()).clamp(1e-5, 1.0);
+                                            l_curr[k] *= step_log.exp();
                                         }
                                     }
                                 }
@@ -847,6 +870,14 @@ pub fn simulate_rate_paths(
         }
     }
 
+    if short_rates
+        .iter()
+        .chain(&cum_short_rates)
+        .chain(&refi_bench_rates)
+        .any(|v| !v.is_finite())
+    {
+        return Err(MbsError::InvalidInput("non-finite simulated rates".into()));
+    }
     Ok(RatePaths {
         n_paths,
         n_months,
@@ -861,40 +892,29 @@ fn resolve_threads(requested: usize, work_items: usize) -> usize {
         .map(|n| n.get())
         .unwrap_or(1);
     let base = if requested == 0 { hw } else { requested };
-    base.max(1).min(work_items.max(1))
+    base.max(1).min(hw).min(work_items.max(1))
 }
 
 fn generate_normals(n_rows: usize, dim: usize, cfg: &McConfig) -> Result<Vec<f64>> {
     let mut out = vec![0.0_f64; n_rows * dim];
-    if cfg.use_sobol && dim <= 1111 {
-        let sobol = SobolSequence::new(dim)?;
-        let mut u_row = vec![0.0_f64; dim];
-        for r in 0..n_rows {
-            sobol.point_into((r + 1) as u32, &mut u_row);
-            let off = r * dim;
-            for d in 0..dim {
-                out[off + d] = norm_inv_cdf(u_row[d]);
+    let mut rng = Xoshiro256Pp::from_seed(cfg.seed);
+    if cfg.use_sobol {
+        let k = dim.min(1111);
+        let sobol = SobolSequence::new(k)?;
+        let shifts: Vec<u32> = (0..k).map(|_| (rng.next_u64() >> 32) as u32).collect();
+        for (r, row) in out.chunks_exact_mut(dim).enumerate() {
+            sobol.point_into((r + 1) as u32, row);
+            for (u, shift) in row.iter_mut().zip(&shifts) {
+                let bits = ((*u * 4294967296.0) as u32) ^ shift;
+                *u = norm_inv_cdf((bits as f64 + 0.5) / 4294967296.0);
+            }
+            for u in &mut row[k..] {
+                *u = norm_inv_cdf(rng.next_uniform());
             }
         }
     } else {
-        let mut rng = Xoshiro256Pp::from_seed(cfg.seed);
-        if cfg.use_sobol {
-            let sobol = SobolSequence::new(1111)?;
-            let mut u_row = vec![0.0_f64; 1111];
-            for r in 0..n_rows {
-                sobol.point_into((r + 1) as u32, &mut u_row);
-                let off = r * dim;
-                for d in 0..1111 {
-                    out[off + d] = norm_inv_cdf(u_row[d]);
-                }
-                for d in 1111..dim {
-                    out[off + d] = norm_inv_cdf(rng.next_uniform());
-                }
-            }
-        } else {
-            for val in &mut out {
-                *val = norm_inv_cdf(rng.next_uniform());
-            }
+        for val in &mut out {
+            *val = norm_inv_cdf(rng.next_uniform());
         }
     }
     Ok(out)

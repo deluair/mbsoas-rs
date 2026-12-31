@@ -26,5 +26,6 @@ pub use rates::{
     SobolSequence,
 };
 pub use valuation::{
-    brent_solve, evaluate_cmo_tranches, evaluate_pool_risk, solve_z_spread, RiskReport,
+    brent_solve, evaluate_cmo_tranches, evaluate_pool_risk, project_pool, solve_z_spread,
+    PoolProjection, RiskReport,
 };

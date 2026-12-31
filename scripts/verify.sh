@@ -10,13 +10,21 @@ if [[ -d ".github/workflows" ]]; then
     echo "ERROR: .github/workflows must not exist (CI is strictly local)." >&2
     exit 1
 fi
-if [[ -x "$HOME/dotfiles/bin/gh-actions-cost-guard" ]]; then
-    "$HOME/dotfiles/bin/gh-actions-cost-guard" .
-else
-    echo "BILLABLE: none"
+if [[ -n "$(git ls-files .github/workflows)" ]]; then
+    echo "Hosted workflows must not be tracked." >&2
+    exit 1
 fi
 
-echo "[Gate 2/6] Zero-leakage scan"
+echo "[Gate 2/6] Tracked-file hygiene and zero-leakage scan"
+if git ls-files | grep -E '(^|/)(\.(status|prompt\.txt|runner\.sh|run\.log|events\.jsonl|last\.md)|.*\.(log|dta|DONE)|target/.*|__pycache__/.*)$'; then
+    echo "Tracked runner or build artifacts" >&2
+    exit 1
+fi
+git ls-files -z | python3 -c 'import pathlib,sys
+for name in sys.stdin.buffer.read().split(b"\0"):
+    if name and pathlib.Path(name.decode()).stat().st_size>3000000:
+        raise SystemExit(f"oversized file: {name!r}")'
+
 python3 - <<'EOF'
 import pathlib
 import re
@@ -59,7 +67,8 @@ EOF
 echo "[Gate 3/6] Rust fmt, clippy, release tests, and std-only purity check"
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace --release
+cargo test --workspace --release --locked
+cargo build --workspace --release --locked
 
 echo "[Gate 4/6] Silicon ARM64+NEON emission, reproducibility, C -O3 baseline, and dataset manifest"
 mkdir -p build
@@ -73,14 +82,16 @@ cmp -s build/silicon_mbsoas "$TMP_ARM" || {
 }
 rm -f "$TMP_ARM"
 clang -O3 -mcpu=native -Wall -Wextra -Werror baselines/c/mbsoas.c -lm -o build/c_mbsoas
-uv run --with numpy python3 data/generate_data.py --check
+export UV_CACHE_DIR="${UV_CACHE_DIR:-${TMPDIR:-/tmp}/mbsoas-uv-$UID}"
+uv_cmd=(uv run --no-project --python 3.12 --with numpy==2.6.0 --with scipy==1.18.1 --with pytest --with ruff)
+"${uv_cmd[@]}" python data/generate_data.py --check
 
 echo "[Gate 5/6] Python lint (ruff) and pytest (binary hygiene + Class A parity)"
-uvx ruff check silicon/ baselines/ tests/ benchmarks/ data/
-PYTHONPATH=. uv run --with pytest,numpy pytest -q tests/
+"${uv_cmd[@]}" ruff check silicon/ baselines/ tests/ benchmarks/ data/
+PYTHONPATH=. "${uv_cmd[@]}" pytest -q tests/
 
 echo "[Gate 6/6] Live benchmark & parity receipt verification (idempotent --check)"
-uv run --with numpy python3 benchmarks/run_benchmarks.py --check
+"${uv_cmd[@]}" python benchmarks/run_benchmarks.py --check
 python3 - <<'EOF'
 import json
 import math
